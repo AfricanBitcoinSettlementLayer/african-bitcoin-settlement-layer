@@ -60,6 +60,15 @@ abslctl: operator commands for a running absl-sequencerd
 
   The sequencer key is read from the key file ABSL_SEQUENCER_KEY_FILE.
 
+  abslctl backup --database <file> --out <file>
+
+    A checked copy of the running service's database, one moment of it.
+
+  abslctl restore --backup <file> --database <new file>
+
+    Put a checked backup in place as a new database, with the service
+    stopped. Nothing is ever overwritten.
+
   abslctl check-pool --pool <pool id> --sequencer-key <public key>
                      [--kept-head <file>] [--daemon <host:port>]
                      [--node-rpc 127.0.0.1:<port> --node-cookie <file>]
@@ -205,6 +214,8 @@ fn main() -> ExitCode {
     let result = match arguments.first().map(String::as_str) {
         Some("register-pool") => register_pool(&arguments[1..]),
         Some("check-pool") => check_pool_command(&arguments[1..]),
+        Some("backup") => backup_command(&arguments[1..]),
+        Some("restore") => restore_command(&arguments[1..]),
         Some("witness-head") => witness_head_command(&arguments[1..]),
         Some("prove-fault") => prove_fault_command(&arguments[1..]),
         Some("report-fault") => fault::report_fault_command(&arguments[1..]),
@@ -576,6 +587,20 @@ impl Node {
 }
 
 impl abslctl::check::Chain for Node {
+    fn unspent(&self, txid: &str, vout: u32) -> Result<Option<(u64, String, u64)>, String> {
+        match self.0.read_call("gettxout", serde_json::json!([txid, vout, false])) {
+            Ok(output) if output.is_null() => Ok(None),
+            Ok(output) => Ok(Some((
+                output["value"]
+                    .as_f64()
+                    .map_or(0, |btc| (btc * 100_000_000.0).round() as u64),
+                output["scriptPubKey"]["hex"].as_str().unwrap_or_default().to_owned(),
+                output["confirmations"].as_u64().unwrap_or(0),
+            ))),
+            Err(_) => self.answering().map(|()| None),
+        }
+    }
+
     fn block_height(&self, hash: &[u8; 32]) -> Result<Option<u32>, String> {
         use miniscript::bitcoin::{BlockHash, hashes::Hash};
         let shown = BlockHash::from_byte_array(*hash).to_string();
@@ -619,6 +644,41 @@ impl abslctl::check::Chain for Node {
             Err(_) => self.answering().map(|()| None),
         }
     }
+}
+
+/// `abslctl backup --database <file> --out <file>`: a checked copy of the
+/// running service's database.
+fn backup_command(arguments: &[String]) -> Result<(), String> {
+    refuse_unknown(arguments, &["--database", "--out"])?;
+    let database = flag(arguments, "--database")?.ok_or("--database is required")?;
+    let out = flag(arguments, "--out")?.ok_or("--out is required")?;
+    let report = absl_adapters::backup::backup(
+        std::path::Path::new(database),
+        std::path::Path::new(out),
+    )?;
+    println!(
+        "BACKED UP {database} to {out}: {} bytes, checked; {} pool(s), {} block(s), {} order event(s)",
+        report.bytes, report.pools, report.blocks, report.order_events
+    );
+    Ok(())
+}
+
+/// `abslctl restore --backup <file> --database <new file>`: put a checked
+/// backup in place as a new database. Stop the service first and start it
+/// on the new file.
+fn restore_command(arguments: &[String]) -> Result<(), String> {
+    refuse_unknown(arguments, &["--backup", "--database"])?;
+    let backup = flag(arguments, "--backup")?.ok_or("--backup is required")?;
+    let database = flag(arguments, "--database")?.ok_or("--database is required")?;
+    let report = absl_adapters::backup::restore(
+        std::path::Path::new(backup),
+        std::path::Path::new(database),
+    )?;
+    println!(
+        "RESTORED {backup} to {database}: checked; {} pool(s), {} block(s), {} order event(s). Start the service with ABSL_SEQUENCER_DB={database}",
+        report.pools, report.blocks, report.order_events
+    );
+    Ok(())
 }
 
 fn witness_head_command(arguments: &[String]) -> Result<(), String> {

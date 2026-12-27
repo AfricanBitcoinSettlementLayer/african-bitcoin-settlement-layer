@@ -27,7 +27,11 @@ Neither means safe for real money.
 | One business, one chance | Judge lists count businesses, not keys: each business is listed once, under its lowest key, so two judges of one case never come from the same business. No key of the appealing payer's business is listed, nor of a business tied to the provider or a key holder. Missed draws are counted per business. | Stand-in nodes, stages 1 and 3 (27 December 2026) |
 | The judging log | Every draw, deadline change, statement record, vote and decision is an entry in a hash-chained log per pool (`ABSL-JLOG/1`, `GET /v1/pools/{pool}/judging/log`). The key holders pin it in every block they sign and check it first: it is not rewritten, new entries are dated as they saw them, each vote is by a drawn judge, each decision is its round's votes, and each draw is the one its list and block give. | Stand-in nodes, stages 1 and 3 (27 December 2026) |
 | A vote or a payer the service ignores | A judge whose vote is not recorded sends it to a key holder (`POST /v1/votes`), who hands it on; a payer left off a judge list sends its registration (`POST /v1/payers`), and the key holder asks the service why (`GET .../judging/candidates/{payer}`). The key holder signs no more blocks while a vote sent in time is missing, or a payer is left off with no registration that explains it. | Stand-in nodes, stages 1 and 3 (27 December 2026) |
-| The checker asks Bitcoin | `abslctl check-pool --node-rpc 127.0.0.1:<port> --node-cookie <file>` confirms on the checker's own node that each draw value is a block mined after the appeal was seen, and that each refund the record calls paid has six confirmations and pays the order's amount. It also checks the judging log against the key holders' pins. | Stand-in nodes, stages 1 and 3 (27 December 2026) |
+| Pinning after the coins move | A pool whose coins are spent or halted takes no orders, but still gets empty blocks while its events or judging move, and its key holders sign them, so a refund paid or a case decided afterwards is pinned too. | Tests; stand-in nodes, stages 1 and 3 (27 December 2026) |
+| Backups | `abslctl backup --database <file> --out <file>` copies the running ledger at one moment and checks the copy; `abslctl restore --backup <file> --database <new file>` puts a checked copy in place. Nothing is overwritten. | Stand-in nodes, stages 1 and 3 (27 December 2026) |
+| Passphrase at the terminal | With neither `ABSL_KEY_PASSPHRASE_FILE` nor `ABSL_KEY_PASSPHRASE` set, a program asks for the key passphrase at its terminal, once, without showing it, so the passphrase is in no file. | Tests |
+| Test files for the records | Generated and checked-in examples of every core signed record (`spec/vectors/core-records-v1`) and of a whole case's judging log with the key holder's signature that pins it (`spec/vectors/judging-log-v1`). A test fails if the code and the files differ. | Tests |
+| The checker asks Bitcoin | `abslctl check-pool --node-rpc 127.0.0.1:<port> --node-cookie <file>` confirms on the checker's own node that each draw value is a block mined after the appeal was seen, and that each refund the record calls paid has six confirmations and pays the order's amount. It also checks the judging log against the key holders' pins, and on the pool that holds the coins, that the collateral is unspent, deep enough and locked to the script rebuilt from the provider's and the seats' keys (`GET /v1/pools/{pool}/collateral`). | Stand-in nodes, stages 1 and 3 (27 December 2026) |
 | The provider must sign | The pool's lock has no path for the key holders alone: every refund and top-up needs the provider's signature as well as the key holders' threshold. The old exit states E and F, which had such a path, are removed from the code. | Signet, stage 1 (18 December 2026) |
 | Notes | A pool is held as twenty equal notes. Each order gets its own, with room for its refund's fee at 100 sat/vB; an order the free notes cannot cover waits. | Signet, stage 1 (18 December 2026); notes running out in tests |
 | Refunds signed in advance | Before the payer is shown an invoice, the provider signs the order's refund at 2, 15 and 100 sat/vB, to the address the payer committed to. The key holders can only complete one of those: the exact amount, to that payer, from that order's notes. | Signet, stage 1 (18 December 2026) |
@@ -65,7 +69,7 @@ Neither means safe for real money.
 | Payer rules | Payer registration, a limit per business (all of a business's keys share one quarter of the pool), and a provider's own block list. | Tests |
 | Fee gauge | New orders are limited to what the fee reserve can refund at the fee rate the nodes report. | Signet |
 
-How to repeat the Signet runs: [`docs/ABSL_SIGNET_LIVE_RUN.md`](docs/ABSL_SIGNET_LIVE_RUN.md).
+How to repeat the Signet runs: [`docs/ABSL_SIGNET_LIVE_RUN.md`](docs/ABSL_SIGNET_LIVE_RUN.md). Every rule as the code enforces it: [`spec/ABSL_IMPLEMENTED_RULEBOOK.md`](spec/ABSL_IMPLEMENTED_RULEBOOK.md).
 
 ## Left
 
@@ -79,13 +83,14 @@ Written up in [`docs/ABSL_DESIGN_NOTES_2026-12-16.md`](docs/ABSL_DESIGN_NOTES_20
 
 ### Next
 
-1. **The Signet run of blocks 5 and 6**, stages 1 and 3.
+1. **The Signet run of the last Rust pieces**, stages 1 and 3.
+2. **Lightning**, last.
 
 ### Known gaps in what is built
 
 - **Judge lists:** a payer left off a list is protected only if it looks for itself and tells a key holder before the draw. Who is one business, and a suspension, rest on the registrar's word.
-- **Heads:** the judging log is pinned by the key holders in the blocks they sign, not in the sequencer's head; a countersignature carries no time of its own. A pool whose collateral is spent gets no more blocks, so judging entries after that are not pinned.
-- **The checker and the collateral.** With a node it confirms draws and refunds, but not yet that the collateral exists or that the seats' keys are the keys in its script.
+- **Heads:** the judging log is pinned by the key holders in the blocks they sign, not in the sequencer's head; a countersignature carries no time of its own.
+- **The checker and old pools.** For a pool whose coins have moved on, the checker sends you to the successor; it does not trace the spend between them.
 - **Fees:** a stuck top-up or move is sped up only by the provider spending its change; the service does not do it. A refund already at 100 sat/vB cannot go higher.
 - **Reorgs** deeper than the two dozen blocks the service remembers are not seen as reorgs; a pool whose collateral is still short after the hour is halted.
 - **A move** keeps the exit window, so moving up a stage takes three weeks; and the new pool keeps nothing of the old one's history but the link.
@@ -93,9 +98,8 @@ Written up in [`docs/ABSL_DESIGN_NOTES_2026-12-16.md`](docs/ABSL_DESIGN_NOTES_20
 ### Not started
 
 - **Lightning.** Invoices are read and a payment can be proven by its preimage, but no real Lightning node is connected: in the runs, the run itself plays the provider's node. The LNURL verify call is not built.
-- **Security of the service, the rest.** TLS and request limits are built; there are no backups yet. Keys are locked with a passphrase, but the passphrase is given to the program in a file or the environment.
+- **Security of the service, the rest.** TLS, request limits, backups and a typed passphrase are built. Backups are by command; nothing takes them on a schedule or keeps them elsewhere.
 - **A second implementation.** An independent verifier and SDK for wallets and providers.
-- **The rulebook.** The written rules have to be rewritten to match what is built, including the removal of partial refunds.
 - **An outside audit,** then a capped pilot. No real funds before both.
 
 ## What ABSL cannot prove

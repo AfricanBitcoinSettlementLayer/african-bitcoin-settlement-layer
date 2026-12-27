@@ -34,6 +34,9 @@ absl/
 │   │       ├── payer_registration.rs   Single payer role: payer- and registrar-signed admission record
 │   │       ├── reservation_record.rs   Canonical provider-signed reservation receipt
 │   │       ├── refund.rs               On-chain refund commitment and opening
+│   │       ├── judge_vote.rs           Judge votes and the decision that commits to them
+│   │       ├── judging_log.rs          A pool's hash-chained judging log, pinned by its key holders
+│   │       ├── block_signature.rs      Key holders' signatures on each block, pinning events and judging
 │   │       ├── errors.rs               Stable protocol validation errors
 │   │       └── version.rs              Protocol and schema version identifiers
 │   ├── absl-engine/                   Pure deterministic business rules
@@ -43,7 +46,8 @@ absl/
 │   │       ├── batch.rs                Deterministic per-pool queued-order admission
 │   │       ├── order.rs                Order states and legal transitions
 │   │       ├── reservation.rs          Atomic reserve, void, release, dispute accounting
-│   │       ├── claims.rs               Deterministic two-pass pro-rata allocation; no adjudication
+│   │       ├── committee.rs            Stages, key holders, judge draws and the key-holder rule
+│   │       ├── ruling.rs               A refund is the whole order, never part of it
 │   │       ├── fork.rs                 Conflicting branches and recovery inputs
 │   │       └── errors.rs               Stable state-machine errors
 │   ├── absl-adapters/                 Interfaces to external systems
@@ -56,6 +60,8 @@ absl/
 │   │       ├── bitcoin_descriptor.rs    Deterministic C/E/F Taproot descriptors
 │   │       ├── bitcoin_tx.rs             F1 exact-sats payout builder and checker
 │   │       ├── sequencer.rs            SQLite pool registry/queue and atomic signed-block commits
+│   │       ├── sequencer/judging_log.rs The pool's judging log and what the key holders have pinned
+│   │       ├── backup.rs               Checked copy of the running service's database, and restore
 │   │       ├── storage.rs              SQLite ledger; signed receipt, reservation, event, and revision commit atomically
 │   │       └── clock.rs                Testable time and block-height sources
 │   ├── absl-boards/                   Legacy, inactive board/quorum scaffolding
@@ -82,8 +88,12 @@ absl/
 │   │   └── src/main.rs                 60-second batch worker and signed-block HTTP API; prototype only
 │   ├── absl-boardd/                   Legacy scaffold; not an active independent validator
 │   │   └── src/main.rs
-│   └── abslctl/                       Local operator and test-fixture CLI
-│       └── src/main.rs
+│   └── abslctl/                       Operator, provider, key-holder and checker commands
+│       ├── src/main.rs                 Commands, including backup, restore and check-pool
+│       ├── src/check.rs                Replays a pool's public record; with a node, checks Bitcoin too
+│       ├── src/blocksign.rs            A key holder signs blocks
+│       ├── src/blockvotes.rs           ... and checks the judging log and votes judges sent it
+│       └── src/judgelist.rs            ... and checks each draw and judge list
 ├── clients/
 │   └── absl-wallet-sdk/               Legacy receipt plus proposed pool-registration/block/intent/binding verifier
 │       └── src/lib.rs

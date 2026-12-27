@@ -1234,6 +1234,43 @@ fn every_draw_statement_vote_and_decision_goes_in_the_judging_log_the_key_holder
 }
 
 #[test]
+fn a_pool_whose_coins_stopped_still_gets_blocks_that_pin_its_judging() {
+    use JudgeOutcome::{NoRefund, Refund};
+    let (fixture, pool_id) = stage_two("pin-after-halt");
+    for seed in 52..=62 {
+        fixture.register_payer(seed);
+    }
+    let appealed_at = fixture.appealed_order(pool_id, 61, 100);
+    let opened = appealed_at + 100;
+    let draw = fixture
+        .store
+        .open_judging(pool_id, [61; 32], [1; 32], opened)
+        .unwrap();
+    // The coins stop: no order is taken any more.
+    fixture
+        .registry
+        .halt_pool(CHAIN, pool_id, "collateral_spent")
+        .unwrap();
+    let judges = seeds_of(&draw.judges);
+    fixture.vote(pool_id, 61, judges[0], Refund, opened + 10).unwrap();
+    fixture.vote(pool_id, 61, judges[1], NoRefund, opened + 20).unwrap();
+    fixture
+        .vote(pool_id, 61, judges[2], Refund, opened + 30)
+        .unwrap()
+        .unwrap();
+    let late = fixture.intent(pool_id, PAYER, 62, opened + 40);
+    let _ = fixture.store.submit_intent(&late, opened + 41);
+    let (count, hash, _) = fixture.store.judging_log_position(pool_id).unwrap();
+    let proposal = fixture
+        .store
+        .propose_block(pool_id, opened + 60, opened + 60, &secret(SEQUENCER))
+        .unwrap()
+        .expect("a block to pin the judging");
+    assert!(proposal.block.block.entries.is_empty());
+    assert_eq!((proposal.judging_count, proposal.judging_hash), (count, hash));
+}
+
+#[test]
 fn at_stage_two_three_outside_judges_are_drawn_and_two_decide() {
     use JudgeOutcome::{NoRefund, Refund};
     let (fixture, pool_id) = stage_two("stage-two-decision");

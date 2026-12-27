@@ -587,6 +587,10 @@ impl abslctl::check::Chain for Node {
     fn transaction(&self, txid: &str) -> Result<Option<(u64, Vec<u64>)>, String> {
         Ok((txid == self.transaction.0).then(|| (self.transaction.1, self.transaction.2.clone())))
     }
+
+    fn unspent(&self, _txid: &str, _vout: u32) -> Result<Option<(u64, String, u64)>, String> {
+        Ok(None)
+    }
 }
 
 #[test]

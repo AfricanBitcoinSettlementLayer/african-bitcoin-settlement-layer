@@ -4145,16 +4145,33 @@ impl SqliteSequencerStore {
             "SELECT registration, next_block_sequence, head_hash, halted FROM sequencer_pools WHERE pool_id = ?1",
             params![pool_id.as_slice()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         ).optional()?.ok_or(SequencerStoreError::UnknownPool)?;
-        if halted != 0 {
-            return Err(SequencerStoreError::PoolHalted);
-        }
         let registration = SignedPoolRegistrationV1::decode(&registration_bytes)?;
         if registration.record.sequencer_key != self.sequencer_key
             || registration.record.pool_id != pool_id
         {
             return Err(SequencerStoreError::WrongSequencer);
         }
-        require_collateral_gate(transaction, &registration.record)?;
+        // A halted pool, or one whose coins have moved on, takes no orders.
+        // While its events or judging still move (a refund paid, a case
+        // decided) it still gets empty blocks, so the key holders pin them.
+        let stopped = if halted != 0 {
+            Some(SequencerStoreError::PoolHalted)
+        } else {
+            match require_collateral_gate(transaction, &registration.record) {
+                Ok(()) => None,
+                Err(
+                    error @ (SequencerStoreError::PoolHalted
+                    | SequencerStoreError::CollateralNotVerified),
+                ) => Some(error),
+                Err(error) => return Err(error),
+            }
+        };
+        let pin_only = stopped.is_some();
+        if let Some(error) = stopped
+            && !allow_empty
+        {
+            return Err(error);
+        }
         let block_sequence = positive(block_seq)?;
         let previous_hash: [u8; 32] = head_hash
             .try_into()
@@ -4175,6 +4192,7 @@ impl SqliteSequencerStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(statement);
+        let queued = if pin_only { Vec::new() } else { queued };
         if queued.is_empty() && !allow_empty {
             return Ok(None);
         }

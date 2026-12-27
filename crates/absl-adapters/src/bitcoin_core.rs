@@ -203,7 +203,7 @@ impl BitcoinCoreClient {
     ) -> Result<Value, BitcoinVerificationError> {
         if !matches!(
             method,
-            "getblockheader" | "getrawtransaction" | "getblockchaininfo"
+            "getblockheader" | "getrawtransaction" | "getblockchaininfo" | "gettxout"
         ) {
             return Err(BitcoinVerificationError::InvalidRequest);
         }

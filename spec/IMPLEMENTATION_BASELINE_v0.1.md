@@ -1,5 +1,7 @@
 # ABSL Implementation Baseline v0.1
 
+> **Superseded on partial payouts (27 December 2026).** A case ends in a full refund or no refund. The claims rounds and two-pass pro-rata shortfall allocation described below are removed from the code: every order is backed in full by its own notes. Where this page says otherwise, [`ABSL_IMPLEMENTED_RULEBOOK.md`](ABSL_IMPLEMENTED_RULEBOOK.md) and [`STATUS.md`](../STATUS.md) are the current word.
+
 > **Historical baseline — superseded for the open-ledger Blocks 1–2 direction (2026-10-12).** This document records the earlier provider-only reservation authority and provider-to-wallet invoice flow. The current target is documented in [ABSL_OPEN_LEDGER_BLOCK_PLAN.md](../docs/ABSL_OPEN_LEDGER_BLOCK_PLAN.md): one shared sequencer, separate public history per collateral pool, wallet intent admission before invoice creation, and provider invoice delivery through ABSL. Keep this file only as a record of the earlier implementation baseline; do not use its provider-only authority or invoice ordering as the current target. The code still implements the legacy flow until sequencer and relay integration are built.
 
 **Purpose:** Freeze a small, testable protocol baseline so implementation can begin without reopening settled design questions in every discussion.

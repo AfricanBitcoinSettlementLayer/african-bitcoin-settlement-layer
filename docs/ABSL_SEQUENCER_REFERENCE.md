@@ -18,7 +18,7 @@ Use a dedicated test key and database. Keys live only in files locked with a pas
 abslctl key new --out sequencer.key        # asks for the passphrase
 export ABSL_SEQUENCER_DB="./absl-sequencer.sqlite"
 export ABSL_SEQUENCER_KEY_FILE="./sequencer.key"
-export ABSL_KEY_PASSPHRASE_FILE="./passphrase"   # or ABSL_KEY_PASSPHRASE
+export ABSL_KEY_PASSPHRASE_FILE="./passphrase"   # or ABSL_KEY_PASSPHRASE; with neither, it asks at the terminal
 export ABSL_SEQUENCER_BIND="127.0.0.1:8090"
 cargo run --offline -p absl-sequencerd
 ```
@@ -49,6 +49,9 @@ All record bodies use canonical protocol bytes encoded as lowercase or uppercase
 | `POST /v1/pools/{pool_id}/top-up/witnesses` | The provider's witnesses for its own inputs as `{"inputs":[{"index":1,"witness":["hex",...]}]}`, signed with the provider key. |
 | `POST /v1/providers` | Import a provider admission (`ABSL-PROVIDER/1`) as `{"record_hex":"..."}`. It must already carry this sequencer's registrar signature. |
 | `GET /v1/pools/{pool_id}/committee` | Public: the pool's seats, each with its committee key, operator key and class, and the signed `ABSL-SEAT/1` record as `record_hex`. |
+| `GET /v1/pools/{pool_id}/collateral` | Public: the keys and NUMS tweak the pool's script is rebuilt from, and the coins its registration commits to, so anyone with a node can check them (`abslctl check-pool --node-rpc`). For a pool whose coins moved on, `moved_to_pool_id`. HTTP 404 for a pool the collateral monitor does not watch. |
+| `GET /v1/pools/{pool_id}/judging/log?from=N` | Public: the pool's judging log (`ABSL-JLOG/1`) from entry N, at most 1,000, with the hash after each, the log's length and how many entries the key holders have pinned. |
+| `GET /v1/pools/{pool_id}/orders/{order_id}/judging/candidates/{payer_key}` | Public: why a payer is or is not on the order's first judge list (`listed`, `same_business_listed`, `conflict`, `suspended`, `not_valid`, `not_registered`, `unexplained`), with the registration that shows it. |
 | `GET /v1/pools/{pool_id}/registration` | Public: the pool's signed registration as `signed_pool_registration_hex`. With the committee, blocks, events and judging routes this is everything `abslctl check-pool` replays. |
 | `GET /v1/pools/{pool_id}/orders/{order_id}/judging` | Public: the current judging draw for an appealed order: round, `draw_entropy` (the Bitcoin block hash the draw was made from), whether outside judges or key holders were asked, the deadline, and which judges have answered. Once decided, `decision` carries the outcome (`refund` or `no_refund`), the count, the signed `ABSL-JDECISION/1` and every signed vote of the deciding round; votes are not shown before that. HTTP 404 before a draw. |
 | `POST /v1/providers/{provider_key}/rails` | A provider publishes its signed rails list as `{"record_hex":"..."}` (`ABSL-RAILS/1`). The signature is the proof; the list must be for the provider in the path, who must be admitted. HTTP 201 when stored, 200 for the same list again, 409 when a list with a higher sequence is already held, 400 when malformed or dated more than two minutes ahead. |

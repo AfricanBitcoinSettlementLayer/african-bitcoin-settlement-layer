@@ -194,11 +194,15 @@ pub fn load_from_env(name: &str) -> Result<SecretKey, String> {
                 .map_err(|error| format!("cannot read ABSL_KEY_PASSPHRASE_FILE {file}: {error}"))?
                 .trim_end_matches(['\r', '\n'])
                 .to_owned(),
-            Err(_) => std::env::var("ABSL_KEY_PASSPHRASE").map_err(|_| {
-                format!(
-                    "{name}_FILE is locked: set ABSL_KEY_PASSPHRASE_FILE or ABSL_KEY_PASSPHRASE"
-                )
-            })?,
+            Err(_) => match std::env::var("ABSL_KEY_PASSPHRASE") {
+                Ok(passphrase) => passphrase,
+                // Neither is set: ask at the terminal, once per program.
+                Err(_) => prompted_passphrase().map_err(|reason| {
+                    format!(
+                        "{name}_FILE is locked: {reason}; type the passphrase at a terminal, or set ABSL_KEY_PASSPHRASE_FILE or ABSL_KEY_PASSPHRASE"
+                    )
+                })?,
+            },
         };
         return unlock(&text, &passphrase).map_err(|error| format!("{name}_FILE {path}: {error}"));
     }
@@ -213,4 +217,45 @@ pub fn load_from_env(name: &str) -> Result<SecretKey, String> {
         return SecretKey::from_slice(&bytes).map_err(|_| format!("{name}_HEX is not a valid key"));
     }
     Err(format!("set {name}_FILE to the key file"))
+}
+
+/// The key passphrase typed at the program's terminal, asked once and kept
+/// for the program's other keys. Nothing typed is shown. The passphrase is
+/// then in no file and no environment variable.
+fn prompted_passphrase() -> Result<String, String> {
+    use std::io::{BufRead, Write};
+    static TYPED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(typed) = TYPED.get() {
+        return Ok(typed.clone());
+    }
+    let terminal = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .map_err(|_| "there is no terminal to ask at".to_owned())?;
+    let stty = |setting: &str| {
+        std::process::Command::new("stty")
+            .arg(setting)
+            .stdin(terminal.try_clone().map_or_else(|_| std::process::Stdio::null(), Into::into))
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    let mut out = terminal
+        .try_clone()
+        .map_err(|_| "the terminal cannot be written to".to_owned())?;
+    let _ = write!(out, "Key passphrase: ");
+    let _ = out.flush();
+    let hidden = stty("-echo");
+    let mut line = String::new();
+    let read = std::io::BufReader::new(&terminal).read_line(&mut line);
+    if hidden {
+        stty("echo");
+    }
+    let _ = writeln!(out);
+    read.map_err(|_| "the passphrase could not be read".to_owned())?;
+    let typed = line.trim_end_matches(['\r', '\n']).to_owned();
+    if typed.is_empty() {
+        return Err("no passphrase was typed".to_owned());
+    }
+    Ok(TYPED.get_or_init(|| typed).clone())
 }

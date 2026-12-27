@@ -294,16 +294,31 @@ fn round(
     votes: &Votes,
     payers: &Payers,
     state: &mut Value,
+    earlier_pool: Option<&str>,
 ) -> Result<String, String> {
     let entry_pool = entry["pool_id"]
         .as_str()
         .ok_or("the entry has no pool_id")?;
-    let start = state["latest_pool"]
-        .as_str()
-        .unwrap_or(entry_pool)
-        .to_owned();
-    let pool = latest_pool(service, &start)?;
-    state["latest_pool"] = json!(pool);
+    let pool = if let Some(earlier) = earlier_pool {
+        earlier.to_owned()
+    } else {
+        let start = state["latest_pool"]
+            .as_str()
+            .unwrap_or(entry_pool)
+            .to_owned();
+        let pool = latest_pool(service, &start)?;
+        state["latest_pool"] = json!(pool);
+        // Earlier pools of the chain: their coins have moved, but their
+        // judging and events may still move, and need pinning.
+        let mut chain: Vec<Value> = state["chain_pools"].as_array().cloned().unwrap_or_default();
+        for known in [entry_pool, start.as_str()] {
+            if known != pool && !chain.iter().any(|item| item.as_str() == Some(known)) {
+                chain.push(json!(known));
+            }
+        }
+        state["chain_pools"] = Value::Array(chain);
+        pool
+    };
     let at = now();
     // Orders the service lists as waiting, as first seen by this key holder.
     let (code, waiting) = request(
@@ -814,9 +829,41 @@ pub fn sign_blocks_command(arguments: &[String]) -> Result<(), String> {
             &votes,
             &payers,
             &mut state,
+            None,
         )
         .unwrap_or_else(|reason| format!("ERROR {reason}"));
         println!("{} {line}", now());
+        // Blocks still proposed for earlier pools of the chain only pin
+        // their events and judging; sign those too.
+        let earlier: Vec<String> = state["chain_pools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|pool| pool.as_str().map(str::to_owned))
+            .collect();
+        for pool in earlier {
+            if !matches!(
+                request("GET", &service, &format!("/v1/pools/{pool}/proposal"), &[], ""),
+                Ok((200, _))
+            ) {
+                continue;
+            }
+            let line = round(
+                &service,
+                &entry,
+                chain,
+                &secret,
+                committee_key,
+                &inbox,
+                &appeals,
+                &votes,
+                &payers,
+                &mut state,
+                Some(&pool),
+            )
+            .unwrap_or_else(|reason| format!("ERROR {reason}"));
+            println!("{} {line}", now());
+        }
         std::fs::write(&state_path, state.to_string())
             .map_err(|error| format!("cannot write {state_path}: {error}"))?;
         if once {

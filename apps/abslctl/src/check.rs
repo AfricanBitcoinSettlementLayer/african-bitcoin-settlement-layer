@@ -61,6 +61,13 @@ pub trait Chain {
     /// # Errors
     /// Returns a description when the node cannot be asked.
     fn transaction(&self, txid: &str) -> Result<Option<(u64, Vec<u64>)>, String>;
+    /// An unspent output's value in sats, its script as hex and its
+    /// confirmations, or `None` when it is spent or unknown. `txid` as block
+    /// explorers show it.
+    ///
+    /// # Errors
+    /// Returns a description when the node cannot be asked.
+    fn unspent(&self, txid: &str, vout: u32) -> Result<Option<(u64, String, u64)>, String>;
 }
 
 /// What a completed check found.
@@ -1350,6 +1357,139 @@ pub fn check_pool_on(
         ));
     }
 
+    // ---- The collateral on Bitcoin -------------------------------------
+    // The script is rebuilt from the published keys, which must be the
+    // registration's provider and the seats' committee keys; the coins must
+    // be the ones the registration commits to, unspent, at that script.
+    let mut collateral_checked = false;
+    let (collateral_status, collateral) = source.get(&format!("{pool}/collateral"))?;
+    let moved_to = collateral
+        .get("moved_to_pool_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if let Some(successor) = &moved_to {
+        report.checked.push(format!(
+            "collateral: the coins have moved on to pool {}; check that pool for them",
+            &successor[..successor.len().min(12)]
+        ));
+    }
+    if collateral_status == 200 && moved_to.is_none() {
+        use absl_adapters::{
+            bitcoin_descriptor::build_block7_state_descriptors_v1,
+            bitcoin_script::Block7KeyProfileV1,
+        };
+        use absl_protocol::pool_registration::{PoolOutPointV1, PoolRegistrationV1};
+        let keys = |name: &str| -> Finding<Vec<[u8; 32]>> {
+            collateral
+                .get(name)
+                .and_then(Value::as_array)
+                .ok_or_else(|| format!("the collateral answer has no {name}"))?
+                .iter()
+                .map(|key| fixed32(key.as_str().ok_or("a key is not text")?))
+                .collect()
+        };
+        let profile = Block7KeyProfileV1 {
+            policy_version: collateral
+                .get("policy_version")
+                .and_then(Value::as_u64)
+                .and_then(|version| u16::try_from(version).ok())
+                .ok_or("the collateral answer has no policy version")?,
+            network: text(&collateral, "network")?
+                .parse()
+                .map_err(|_| "the collateral answer names no known network")?,
+            provider_key: fixed32(text(&collateral, "provider_key")?)?,
+            backup_key: fixed32(text(&collateral, "backup_key")?)?,
+            committee_keys: keys("committee_keys")?,
+        };
+        if profile.provider_key != registered.provider_key {
+            return Err("the collateral's provider key is not the registered provider's".to_owned());
+        }
+        let profile_keys: BTreeSet<[u8; 32]> = profile.committee_keys.iter().copied().collect();
+        if !committee_keys.is_empty() && profile_keys != committee_keys {
+            return Err("the collateral's committee keys are not the seats' committee keys".to_owned());
+        }
+        let validated = profile
+            .validate()
+            .map_err(|_| "the collateral's keys do not make a valid script")?;
+        let descriptors = build_block7_state_descriptors_v1(
+            &validated,
+            fixed32(text(&collateral, "nums_tweak")?)?,
+        )
+        .map_err(|_| "the collateral's script cannot be rebuilt")?;
+        if descriptors.c.descriptor_hash != registered.collateral_policy_hash {
+            return Err("the collateral's script is not the one the registration commits to".to_owned());
+        }
+        let mut outpoints = Vec::new();
+        let mut shown = Vec::new();
+        for outpoint in collateral
+            .get("outpoints")
+            .and_then(Value::as_array)
+            .ok_or("the collateral answer has no outpoints")?
+        {
+            let txid_text = text(outpoint, "txid")?;
+            let vout = outpoint
+                .get("vout")
+                .and_then(Value::as_u64)
+                .and_then(|vout| u32::try_from(vout).ok())
+                .ok_or("an outpoint has no output number")?;
+            let mut txid = fixed32(txid_text)?;
+            txid.reverse();
+            outpoints.push(PoolOutPointV1 { txid, vout });
+            shown.push((txid_text.to_owned(), vout));
+        }
+        if PoolRegistrationV1::outpoint_set_commitment(&outpoints)
+            .map_err(|_| "the collateral's coins cannot be committed to")?
+            != registered.outpoint_set_commitment
+        {
+            return Err("the collateral's coins are not the ones the registration commits to".to_owned());
+        }
+        if let Some(chain) = chain {
+            let minimum = collateral
+                .get("minimum_confirmations")
+                .and_then(Value::as_u64)
+                .unwrap_or(6);
+            let mut total = 0_u64;
+            for (txid, vout) in &shown {
+                match chain.unspent(txid, *vout)? {
+                    Some((value, script, confirmations)) => {
+                        if script != descriptors.c.script_pubkey_hex {
+                            return Err(format!(
+                                "collateral coin {txid}:{vout} on your node is not locked to the pool's script"
+                            ));
+                        }
+                        if confirmations < minimum {
+                            return Err(format!(
+                                "collateral coin {txid}:{vout} has {confirmations} confirmation(s) on your node; the pool needs {minimum}"
+                            ));
+                        }
+                        total = total.saturating_add(value);
+                    }
+                    None => {
+                        return Err(format!(
+                            "collateral coin {txid}:{vout} is spent or unknown on your node"
+                        ));
+                    }
+                }
+            }
+            if total < registered.collateral_sats {
+                return Err(format!(
+                    "the collateral on your node is {total} sats; the registration says {}",
+                    registered.collateral_sats
+                ));
+            }
+            report.checked.push(format!(
+                "Bitcoin: the collateral is {} coin(s), {total} sats, unspent and at least {minimum} deep on your node, locked to the script rebuilt from the provider's and the seats' keys",
+                shown.len()
+            ));
+            collateral_checked = true;
+        } else {
+            report.checked.push(format!(
+                "collateral: the script rebuilt from the provider's and the seats' keys is the registered one, and the {} coin(s) published are the ones the registration commits to",
+                shown.len()
+            ));
+        }
+    }
+
     // ---- What this cannot establish -------------------------------------
     if report.head.is_none() && kept_heads.is_empty() {
         report.not_checked.push(
@@ -1373,10 +1513,12 @@ pub fn check_pool_on(
                 "Bitcoin: {refunds_on_chain} refund(s) confirmed at least six times on your node, each paying the order's amount"
             ));
         }
-        report.not_checked.push(
-            "the collateral itself on Bitcoin: that it exists and that the seats' keys are the keys in its script"
-                .to_owned(),
-        );
+        if !collateral_checked && moved_to.is_none() {
+            report.not_checked.push(
+                "the collateral itself on Bitcoin: the service does not publish it for this pool (its coins may have moved to a successor; check that pool)"
+                    .to_owned(),
+            );
+        }
     } else {
         report.not_checked.push(
             "anything on Bitcoin: that the collateral exists, that the seats' keys are the keys in its script, that a draw value is a real block. Check with --node-rpc"

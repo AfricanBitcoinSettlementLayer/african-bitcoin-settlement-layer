@@ -1,5 +1,6 @@
 //! Interfaces between the protocol engine and external systems.
 
+pub mod backup;
 pub mod bitcoin;
 pub mod bitcoin_core;
 pub mod bitcoin_descriptor;

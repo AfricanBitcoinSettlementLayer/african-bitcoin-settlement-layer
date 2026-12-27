@@ -3289,6 +3289,54 @@ fn run() -> Step<()> {
         !check_with(&keys.public("someone-else"))?.status.success(),
         "checked against any other sequencer key, the same record is rejected",
     )?;
+    // The pool that holds the coins now: the checker confirms them on the
+    // node, at the script rebuilt from the provider's and the seats' keys.
+    let live = Command::new(&abslctl_binary)
+        .args(["check-pool", "--pool", &full_hex, "--sequencer-key"])
+        .arg(hex(&sequencer_key))
+        .args(["--daemon", &bind, "--node-rpc", &node1_rpc, "--node-cookie"])
+        .arg(&cookie1)
+        .output()
+        .map_err(|error| format!("could not run {}: {error}", abslctl_binary.display()))?;
+    let live_said = String::from_utf8_lossy(&live.stdout).into_owned();
+    for line in live_said.lines().filter(|line| line.contains("collateral")) {
+        println!("        | {line}");
+    }
+    check(
+        live.status.success() && live_said.contains("Bitcoin: the collateral is"),
+        "on the pool holding the coins now, the checker confirms them on its own node: unspent, deep enough, at the script of the provider's and the seats' keys",
+    )?;
+    // A backup of the ledger while the daemon runs, and a restore of it.
+    let backup_file = work_dir.join(format!("absl-daemon-run-{started}-backup.sqlite3"));
+    let restored_file = work_dir.join(format!("absl-daemon-run-{started}-restored.sqlite3"));
+    let backed = Command::new(&abslctl_binary)
+        .args(["backup", "--database"])
+        .arg(&database)
+        .arg("--out")
+        .arg(&backup_file)
+        .output()
+        .map_err(|error| format!("could not run {}: {error}", abslctl_binary.display()))?;
+    let restored = Command::new(&abslctl_binary)
+        .args(["restore", "--backup"])
+        .arg(&backup_file)
+        .arg("--database")
+        .arg(&restored_file)
+        .output()
+        .map_err(|error| format!("could not run {}: {error}", abslctl_binary.display()))?;
+    let again = Command::new(&abslctl_binary)
+        .args(["backup", "--database"])
+        .arg(&database)
+        .arg("--out")
+        .arg(&backup_file)
+        .output()
+        .map_err(|error| format!("could not run {}: {error}", abslctl_binary.display()))?;
+    check(
+        backed.status.success()
+            && String::from_utf8_lossy(&backed.stdout).contains("checked;")
+            && restored.status.success()
+            && !again.status.success(),
+        "abslctl backup copies the ledger while the daemon runs and checks the copy; restore puts it back as a new file; nothing is overwritten",
+    )?;
     // ------------------------------------------------------------------
     step(
         20,

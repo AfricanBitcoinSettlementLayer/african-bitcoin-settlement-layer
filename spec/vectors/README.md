@@ -27,3 +27,5 @@ fork summary is a deterministic reconciliation manifest, not a spend decision.
 - `payer-block-v1/`: self-generated provider-signed payer block.
 - `committee-seat-v1/`: self-generated provider admission and committee seat.
 - `judge-vote-v1/`: self-generated judge votes and the decision that commits to them.
+- `judging-log-v1/`: self-generated judging log for one case (draw, statement records, deadline, votes, decision) and the key-holder block signature that pins it.
+- `core-records-v1/`: self-generated pool registration, order, block, events, head, fault, handover, takeover, late-statement note and rails, linked as in one real order.

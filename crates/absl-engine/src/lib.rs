@@ -2,7 +2,6 @@
 
 pub mod batch;
 pub mod capacity;
-pub mod claims;
 pub mod committee;
 pub mod errors;
 pub mod fork;

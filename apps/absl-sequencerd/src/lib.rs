@@ -1740,6 +1740,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/pools/{pool_id}/committee", get(pool_committee))
         .route("/v1/pools/{pool_id}/registration", get(pool_registration))
+        .route("/v1/pools/{pool_id}/collateral", get(pool_collateral))
         .route(
             "/v1/pools/{pool_id}/top-up",
             get(pool_top_up).post(request_top_up),
@@ -3048,6 +3049,61 @@ async fn submit_top_up_witnesses(
 
 /// Public: the pool's signed registration, so anyone can check the record
 /// against what the sequencer signed when the pool opened.
+/// Public: what the pool's collateral is, so anyone with a Bitcoin node can
+/// check it: the keys and NUMS tweak its script is rebuilt from, and the
+/// coins the registration commits to. 404 for a pool the collateral monitor
+/// does not watch, such as one whose coins have moved on.
+async fn pool_collateral(
+    State(state): State<AppState>,
+    Path(pool_hex): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|_| bad_request())?;
+    let not_watched = ApiError {
+        code: StatusCode::NOT_FOUND,
+        message: "the collateral monitor does not watch this pool",
+    };
+    let request = state
+        .operator
+        .as_ref()
+        .and_then(|operator| {
+            operator.watched.lock().ok().and_then(|watched| {
+                watched
+                    .iter()
+                    .find(|request| request.pool_id == pool_id)
+                    .cloned()
+            })
+        })
+        .ok_or(not_watched)?;
+    // Coins that moved on to a successor are that pool's to show.
+    let moved = state
+        .store
+        .pool_status(pool_id, unix_time())
+        .map_err(map_store_error)?
+        .and_then(|status| status.successor_pool_id);
+    if let Some(successor) = moved {
+        return Ok(Json(json!({
+            "pool_id": pool_hex,
+            "moved_to_pool_id": encode_hex(&successor),
+        })));
+    }
+    let profile = &request.key_profile;
+    let display = |txid: &[u8; 32]| encode_hex(&txid.iter().rev().copied().collect::<Vec<_>>());
+    Ok(Json(json!({
+        "pool_id": pool_hex,
+        "policy_version": profile.policy_version,
+        "network": profile.network.to_string(),
+        "provider_key": encode_hex(&profile.provider_key),
+        "backup_key": encode_hex(&profile.backup_key),
+        "committee_keys": profile.committee_keys.iter().map(|key| encode_hex(key)).collect::<Vec<_>>(),
+        "nums_tweak": encode_hex(&request.nums_tweak),
+        "minimum_confirmations": request.minimum_confirmations,
+        "outpoints": request.outpoints.iter().map(|outpoint| json!({
+            "txid": display(&outpoint.txid),
+            "vout": outpoint.vout,
+        })).collect::<Vec<_>>(),
+    })))
+}
+
 async fn pool_registration(
     State(state): State<AppState>,
     Path(pool_hex): Path<String>,
