@@ -464,7 +464,11 @@ impl Signers {
         let mut logs = Vec::new();
         for (index, key_file) in key_files.iter().enumerate() {
             let log = PathBuf::from(format!("{}-signer-{}.log", log_prefix.display(), index + 1));
-            let state = PathBuf::from(format!("{}-signer-{}.json", log_prefix.display(), index + 1));
+            let state = PathBuf::from(format!(
+                "{}-signer-{}.json",
+                log_prefix.display(),
+                index + 1
+            ));
             let output = std::fs::File::create(&log).map_err(fail("signer log"))?;
             let errors = output.try_clone().map_err(fail("signer log"))?;
             let mut command = Command::new(abslctl);
@@ -492,9 +496,9 @@ impl Signers {
     }
 
     fn any_log_has(&self, needle: &str) -> bool {
-        self.logs.iter().any(|log| {
-            std::fs::read_to_string(log).is_ok_and(|text| text.contains(needle))
-        })
+        self.logs
+            .iter()
+            .any(|log| std::fs::read_to_string(log).is_ok_and(|text| text.contains(needle)))
     }
 }
 
@@ -1072,6 +1076,13 @@ fn run() -> Step<()> {
     let outside: Vec<String> = (1..=OUTSIDE_JUDGE_POOL)
         .map(|n| format!("outside-payer-{n}"))
         .collect();
+    // The label of a second key of outside-payer-1's business whose key
+    // sorts after that payer's own.
+    let second_key_label = (0_u32..)
+        .map(|n| format!("{}-second-key-{n}", outside[0]))
+        .find(|label| keys.public(label) > keys.public(&outside[0]))
+        .unwrap_or_default();
+    let mut second_registration: Option<SignedPayerRegistrationV1> = None;
     if stage >= 2 {
         for label in &outside {
             let registration = SignedPayerRegistrationV1::sign(
@@ -1100,6 +1111,32 @@ fn run() -> Step<()> {
                 "{} more payers registered: from stage two, the people a case is drawn from",
                 count(OUTSIDE_JUDGE_POOL)
             ),
+        )?;
+        // A second key of the first outside payer's business, sorting after
+        // its first key: the business still has one chance in a draw.
+        let second = SignedPayerRegistrationV1::sign(
+            PayerRegistrationV1 {
+                chain_genesis_hash: chain_id,
+                payer_key: keys.public(&second_key_label),
+                registrar_key: sequencer_key,
+                identity_commitment: keys.bytes(&format!("identity-{}", outside[0])),
+                affiliated_provider_key: [0; 32],
+                registered_at: started - 60,
+                valid_until: started + 30 * 86_400,
+            },
+            &keys.secret(&second_key_label),
+            &sequencer,
+        )
+        .map_err(fail("payer registration"))?;
+        api.post(
+            "/v1/payers",
+            &json!({"record_hex": hex(&second.encode().map_err(fail("encode payer"))?)}),
+            201,
+        )?;
+        second_registration = Some(second);
+        check(
+            true,
+            "a second key of one of those businesses is registered too",
         )?;
     }
     // ------------------------------------------------------------------
@@ -1351,7 +1388,9 @@ fn run() -> Step<()> {
         )
     })?;
     let (_, block_signed) = api.get(&format!("{pool_path}/blocks/1/signatures"))?;
-    let block_signers = block_signed["signatures_hex"].as_array().map_or(0, Vec::len);
+    let block_signers = block_signed["signatures_hex"]
+        .as_array()
+        .map_or(0, Vec::len);
     check(
         block_signers >= threshold && _signers.any_log_has("the block is stored"),
         &format!(
@@ -1781,15 +1820,30 @@ fn run() -> Step<()> {
         })
         .ok_or("the appeal sent to a key holder did not reach the record")?;
     check(
-        _signers.any_log_has(&format!("handed the appeal on order {}", &hex(&order_id)[..12])),
+        _signers.any_log_has(&format!(
+            "handed the appeal on order {}",
+            &hex(&order_id)[..12]
+        )),
         "the payer sent its appeal to a key holder: the key holder handed it to the service",
     )?;
     // With no new order, the next block is empty: it pins the fiat report
     // and the appeal, with their times, under the key holders' signatures.
-    api.wait_for(&format!("{pool_path}/blocks/2/signatures"), 150, |code, answer| {
-        code == 200 && answer["signatures_hex"].as_array().is_some_and(|list| list.len() >= threshold)
-    })
-    .ok_or_else(|| format!("no block pinned the order events; daemon log:\n{}", daemon.log_tail()))?;
+    api.wait_for(
+        &format!("{pool_path}/blocks/2/signatures"),
+        150,
+        |code, answer| {
+            code == 200
+                && answer["signatures_hex"]
+                    .as_array()
+                    .is_some_and(|list| list.len() >= threshold)
+        },
+    )
+    .ok_or_else(|| {
+        format!(
+            "no block pinned the order events; daemon log:\n{}",
+            daemon.log_tail()
+        )
+    })?;
     check(
         true,
         &format!(
@@ -1867,6 +1921,34 @@ fn run() -> Step<()> {
                 count(OUTSIDE_JUDGE_POOL)
             ),
         )?;
+        check(
+            !on_list.contains(&hex(&keys.public(&second_key_label))),
+            "one business, one chance: the business with two keys is on the list once",
+        )?;
+        // Its second key finds itself left off and shows its registration
+        // to a key holder, who will ask the service why before it signs a
+        // block with the draw.
+        if let Some(second) = &second_registration {
+            let key_holder = Api {
+                address: SocketAddr::from_str(&signer_listen).map_err(fail("signer address"))?,
+                tls_ca: None,
+            };
+            key_holder.post(
+                "/v1/payers",
+                &json!({"record_hex": hex(&second.encode().map_err(fail("encode payer"))?)}),
+                202,
+            )?;
+            let (code, why) = api.get(&format!(
+                "{order_path}/judging/candidates/{}",
+                hex(&keys.public(&second_key_label))
+            ))?;
+            check(
+                code == 200
+                    && why["answer"] == "same_business_listed"
+                    && why["registration_hex"].is_string(),
+                "asked why that key is not listed, the service shows the listed key of the same business",
+            )?;
+        }
         // A payer registered now, after the list was fixed, cannot be drawn.
         let late = SignedPayerRegistrationV1::sign(
             PayerRegistrationV1 {
@@ -2200,9 +2282,37 @@ fn run() -> Step<()> {
             "a vote from a key holder, or from a payer who was not drawn, is refused",
         )?;
     }
-    // Votes go refund, no refund, refund, ...; the last one decides.
+    // Votes go refund, no refund, refund, ...; the last one decides. The
+    // first judge sends its vote to a key holder, as it would if the service
+    // did not record it: the key holder hands it on.
     let mut undecided = true;
-    for (index, judge) in judges[..judges.len() - 1].iter().enumerate() {
+    {
+        let key_holder = Api {
+            address: SocketAddr::from_str(&signer_listen).map_err(fail("signer address"))?,
+            tls_ca: None,
+        };
+        key_holder.post(
+            "/v1/votes",
+            &sign_vote(&judges[0], JudgeOutcome::Refund)?,
+            202,
+        )?;
+        let first_key = hex(&keys.public(&judges[0]));
+        let answered = api.wait_for(&format!("{order_path}/judging"), 60, |code, draw| {
+            code == 200
+                && draw["judges"].as_array().is_some_and(|list| {
+                    list.iter().any(|judge| {
+                        judge["judge_key"].as_str() == Some(first_key.as_str())
+                            && judge["answered_at"].is_u64()
+                    })
+                })
+        });
+        check(
+            answered.is_some()
+                && _signers.any_log_has(&format!("handed {}'s vote", &first_key[..12])),
+            "the first judge sent its vote to a key holder: the key holder handed it to the service",
+        )?;
+    }
+    for (index, judge) in judges[..judges.len() - 1].iter().enumerate().skip(1) {
         let outcome = if index % 2 == 0 {
             JudgeOutcome::Refund
         } else {
@@ -2234,6 +2344,20 @@ fn run() -> Step<()> {
             count(judges.len()),
             count(judges.len())
         ),
+    )?;
+
+    // The next block pins the whole judging log: the draw, both statement
+    // records, the deadline that moved, every vote and the decision.
+    let pinned = api.wait_for(&format!("{pool_path}/judging/log"), 150, |code, log| {
+        code == 200
+            && log["count"]
+                .as_u64()
+                .is_some_and(|count| count >= 3 + judges.len() as u64)
+            && log["pinned"] == log["count"]
+    });
+    check(
+        pinned.is_some(),
+        "the key holders' next block pins the judging log: the draw, both statements' records, every vote and the decision",
     )?;
 
     // ------------------------------------------------------------------
@@ -2431,7 +2555,9 @@ fn run() -> Step<()> {
             &format!("{order_path}/refund"),
             REFUND_BUMP_AFTER_SECONDS + 12 * DAEMON_TICK_SECONDS,
             |_, refund| {
-                refund["txid"].as_str().is_some_and(|txid| txid != refund_txid_shown)
+                refund["txid"]
+                    .as_str()
+                    .is_some_and(|txid| txid != refund_txid_shown)
                     && refund["complete"] == false
             },
         )
@@ -2590,10 +2716,7 @@ fn run() -> Step<()> {
         }
         std::thread::sleep(Duration::from_secs(1));
     }
-    check(
-        noticed,
-        "the daemon saw the block leave the chain: a reorg",
-    )?;
+    check(noticed, "the daemon saw the block leave the chain: a reorg")?;
     std::thread::sleep(Duration::from_secs(2 * DAEMON_TICK_SECONDS + 2));
     let (_, during) = api.get(&format!("/v1/pools/{successor_hex}/status"))?;
     check(
@@ -2696,7 +2819,10 @@ fn run() -> Step<()> {
         )
     })?;
     check(
-        _signers.any_log_has(&format!("handed order {} to the service", &hex(&second_order)[..12])),
+        _signers.any_log_has(&format!(
+            "handed order {} to the service",
+            &hex(&second_order)[..12]
+        )),
         "the payer sent the order to a key holder, not the service: the key holder handed it on and a block answered it",
     )?;
     check(
@@ -3113,7 +3239,8 @@ fn run() -> Step<()> {
             .arg(hex(key))
             .arg("--kept-head")
             .arg(kept_head(1))
-            .args(["--daemon", &bind])
+            .args(["--daemon", &bind, "--node-rpc", &node1_rpc, "--node-cookie"])
+            .arg(&cookie1)
             .output()
             .map_err(|error| format!("could not run {}: {error}", abslctl_binary.display()))
     };
@@ -3129,8 +3256,30 @@ fn run() -> Step<()> {
     }
     check(
         String::from_utf8_lossy(&checked.stdout).contains("each signed by at least")
-            && String::from_utf8_lossy(&checked.stdout).contains("order events: the key holders pinned"),
+            && String::from_utf8_lossy(&checked.stdout)
+                .contains("order events: the key holders pinned"),
         "the checker verifies the key holders' signatures on every block, and the order events they pinned",
+    )?;
+    let said = String::from_utf8_lossy(&checked.stdout).into_owned();
+    check(
+        said.contains("judging log:")
+            && said.contains("every logged decision is its round's logged votes"),
+        "the checker verifies the judging log the key holders pinned: every draw, statement record, vote and the decision",
+    )?;
+    check(
+        said.contains("refund(s) confirmed at least six times on your node")
+            && (stage == 1 || said.contains("draw value(s) are blocks in your node's chain")),
+        if stage == 1 {
+            "with a node of its own, the checker confirms the refund on Bitcoin: six confirmations, the order's amount"
+        } else {
+            "with a node of its own, the checker confirms the draw's block and the refund on Bitcoin"
+        },
+    )?;
+    check(
+        !_signers.any_log_has("judging log")
+            && !_signers.any_log_has("judge list of order")
+            && !_signers.any_log_has("is not in the judging log"),
+        "no key holder refused a block over the judging log, a judge list or a missing vote",
     )?;
     check(
         true,
@@ -3817,7 +3966,8 @@ fn run() -> Step<()> {
         tls_ca: None,
     };
     check(
-        !matches!(in_the_clear.get("/healthz"), Ok((200, _))) && matches!(api3.get("/healthz"), Ok((200, _))),
+        !matches!(in_the_clear.get("/healthz"), Ok((200, _)))
+            && matches!(api3.get("/healthz"), Ok((200, _))),
         "the standby answers only over TLS, with its own certificate: the new service, the key holders and the checker reach it at https://",
     )?;
     for label in std::iter::once("provider").chain(operators.iter().map(String::as_str)) {
@@ -3947,7 +4097,11 @@ fn run() -> Step<()> {
         &json!({"record_hex": hex(&rails.encode().map_err(fail("encode rails"))?)}),
         201,
     )?;
-    api2.post("/v1/intents", &json!({"record_hex": carried_intent_hex}), 202)?;
+    api2.post(
+        "/v1/intents",
+        &json!({"record_hex": carried_intent_hex}),
+        202,
+    )?;
     let carried_block = api2
         .wait_for(&format!("{carried_path}/block"), 90, |code, answer| {
             code == 200 && answer["status"] == "accepted"
@@ -3958,8 +4112,9 @@ fn run() -> Step<()> {
                 daemon2.log_tail()
             )
         })?;
-    let carried_block = SignedPoolBlockV1::decode(&decode_hex(field(&carried_block, "block_hex")?)?)
-        .map_err(fail("carried block"))?;
+    let carried_block =
+        SignedPoolBlockV1::decode(&decode_hex(field(&carried_block, "block_hex")?)?)
+            .map_err(fail("carried block"))?;
     let carried_entry = carried_block
         .block
         .entries
@@ -4006,7 +4161,11 @@ fn run() -> Step<()> {
         .collect::<Step<_>>()?;
     let mut carried_signed = carried_presign.clone();
     carried_signed["signatures_hex"] = json!(carried_signatures);
-    api2.post(&format!("{carried_path}/refund-presign"), &carried_signed, 201)?;
+    api2.post(
+        &format!("{carried_path}/refund-presign"),
+        &carried_signed,
+        201,
+    )?;
     let carried_created = unix_now();
     let carried_preimage = keys.bytes("payment-preimage-4");
     let carried_terms = TermsV2 {
@@ -4031,7 +4190,10 @@ fn run() -> Step<()> {
         InvoiceBindingV1 {
             chain_genesis_hash: chain_id,
             pool_id: live_id,
-            accepted_block_hash: carried_block.block.block_hash().map_err(fail("block hash"))?,
+            accepted_block_hash: carried_block
+                .block
+                .block_hash()
+                .map_err(fail("block hash"))?,
             block_sequence: carried_block.block.sequence,
             queue_sequence: carried_entry.queue_sequence,
             order_id: carried_order,
@@ -4278,7 +4440,8 @@ fn run() -> Step<()> {
         .and_then(Value::as_str)
         .and_then(|text| decode_hex(text).ok())
         .and_then(|bytes| {
-            absl_protocol::pool_lifecycle::SignedPoolLifecycleEventV1::decode(&bytes, &standby_key).ok()
+            absl_protocol::pool_lifecycle::SignedPoolLifecycleEventV1::decode(&bytes, &standby_key)
+                .ok()
         });
     let (_, adopted_status) = api3.get(&format!("/v1/pools/{live_hex}/status"))?;
     check(
@@ -4329,7 +4492,10 @@ fn run() -> Step<()> {
         .output()
         .map_err(|error| format!("could not run {}: {error}", abslctl_binary.display()))?;
     let carried_report = String::from_utf8_lossy(&carried_check.stdout).into_owned();
-    for line in carried_report.lines().filter(|line| line.contains("takeover")) {
+    for line in carried_report
+        .lines()
+        .filter(|line| line.contains("takeover"))
+    {
         println!("        | {line}");
     }
     if !carried_check.status.success() {
@@ -4435,499 +4601,533 @@ fn run() -> Step<()> {
     println!("        waiting {wait} seconds for the appeal window to close...");
     std::thread::sleep(Duration::from_secs(wait));
     let release_txid_shown = if stage == 3 {
-    let (release_code, opened) =
-        api3.post_signed(&release_route, &release_body, &keys.secret("provider"))?;
-    if release_code != 201 {
-        return Err(format!(
-            "the release was not opened: {release_code} {opened}\ndaemon log:\n{}",
-            daemon3.log_tail()
-        ));
-    }
-    let release = &opened["release"];
-    let release_sighashes: Vec<[u8; 32]> = release["sighashes"]
-        .as_array()
-        .ok_or("no release sighashes")?
-        .iter()
-        .map(|sighash| {
-            decode_hex(sighash.as_str().unwrap_or_default())
-                .ok()
-                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-                .ok_or("a release sighash is not 32 bytes".to_owned())
-        })
-        .collect::<Step<_>>()?;
-    let released_sats = release["released_sats"]
-        .as_u64()
-        .ok_or("no released sats")?;
-    let release_fee = release["miner_fee_sats"].as_u64().ok_or("no release fee")?;
-    check(
-        release_sighashes.len() == NOTES_PER_POOL - held_notes.len()
-            && released_sats + release_fee == live_collateral - held_sats,
-        &format!(
-            "the window is over and nothing is open in the carried pool: one transaction returns its {} notes, {} sats to the provider after a {release_fee}-sat fee",
-            NOTES_PER_POOL - held_notes.len(),
-            sats(released_sats)
-        ),
-    )?;
-    let sign_release_with = |label: &str, release_sighashes: &[[u8; 32]]| -> Step<Value> {
-        let keypair = Keypair::from_secret_key(&secp, &keys.secret(label));
-        let signatures: Vec<String> = release_sighashes
+        let (release_code, opened) =
+            api3.post_signed(&release_route, &release_body, &keys.secret("provider"))?;
+        if release_code != 201 {
+            return Err(format!(
+                "the release was not opened: {release_code} {opened}\ndaemon log:\n{}",
+                daemon3.log_tail()
+            ));
+        }
+        let release = &opened["release"];
+        let release_sighashes: Vec<[u8; 32]> = release["sighashes"]
+            .as_array()
+            .ok_or("no release sighashes")?
             .iter()
             .map(|sighash| {
-                hex(&secp
-                    .sign_schnorr_no_aux_rand(&secp256k1::Message::from_digest(*sighash), &keypair)
-                    .serialize())
+                decode_hex(sighash.as_str().unwrap_or_default())
+                    .ok()
+                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                    .ok_or("a release sighash is not 32 bytes".to_owned())
             })
-            .collect();
-        api3.post(
-            &format!("{full_path}/exit/signatures"),
-            &json!({
-                "committee_key_hex": hex(&keys.public(label)),
-                "signatures_hex": signatures,
-            }),
-            202,
-        )
-    };
-    let sign_release = |label: &str| sign_release_with(label, &release_sighashes);
-    let mut signed_release = Value::Null;
-    for label in &committee[..threshold] {
-        signed_release = sign_release(label)?;
-    }
-    check(
-        signed_release["release"]["complete"] == false,
-        &format!(
-            "{} key holders alone cannot release the notes: the provider must sign too",
-            count(threshold)
-        ),
-    )?;
-    let signed_release = sign_release("provider")?;
-    check(
-        signed_release["release"]["complete"] == true,
-        "with the provider's signature the release is complete",
-    )?;
-    let release_txid_shown = signed_release["release"]["txid"]
-        .as_str()
-        .ok_or("no release txid")?
-        .to_owned();
-    println!("        release transaction: {release_txid_shown}");
-    let release_txid = Txid::from_str(&release_txid_shown)
-        .map_err(fail("release txid"))?
-        .to_byte_array();
-    // A note the carried pool holds: not one the open order holds.
-    let free_vout = (0..NOTES_PER_POOL as u32)
-        .find(|vout| {
-            !held_notes
+            .collect::<Step<_>>()?;
+        let released_sats = release["released_sats"]
+            .as_u64()
+            .ok_or("no released sats")?;
+        let release_fee = release["miner_fee_sats"].as_u64().ok_or("no release fee")?;
+        check(
+            release_sighashes.len() == NOTES_PER_POOL - held_notes.len()
+                && released_sats + release_fee == live_collateral - held_sats,
+            &format!(
+                "the window is over and nothing is open in the carried pool: one transaction returns its {} notes, {} sats to the provider after a {release_fee}-sat fee",
+                NOTES_PER_POOL - held_notes.len(),
+                sats(released_sats)
+            ),
+        )?;
+        let sign_release_with = |label: &str, release_sighashes: &[[u8; 32]]| -> Step<Value> {
+            let keypair = Keypair::from_secret_key(&secp, &keys.secret(label));
+            let signatures: Vec<String> = release_sighashes
                 .iter()
-                .any(|(txid, held)| *txid == renewal_txid_shown && *held == u64::from(*vout))
-        })
-        .ok_or("every note is held")?;
-    let first_note = PoolOutPointV1 {
-        txid: renewal_txid,
-        vout: free_vout,
-    };
-    let release_seen = chain.settle(|| {
-        let first = node1.get_spending_transaction(first_note).ok()??;
-        let second = node2.get_spending_transaction(first_note).ok()??;
-        (first.txid == release_txid && second.txid == release_txid).then_some(())
-    });
-    check(
-        release_seen.is_some(),
-        "both nodes accepted the release: the provider's and the key holders' signatures are valid on every note",
-    )?;
-    // No block takes it: the daemon puts out the same release at a higher
-    // fee, to the same address, and everyone signs again.
-    let bumped_exit = api3
-        .wait_for(
+                .map(|sighash| {
+                    hex(&secp
+                        .sign_schnorr_no_aux_rand(
+                            &secp256k1::Message::from_digest(*sighash),
+                            &keypair,
+                        )
+                        .serialize())
+                })
+                .collect();
+            api3.post(
+                &format!("{full_path}/exit/signatures"),
+                &json!({
+                    "committee_key_hex": hex(&keys.public(label)),
+                    "signatures_hex": signatures,
+                }),
+                202,
+            )
+        };
+        let sign_release = |label: &str| sign_release_with(label, &release_sighashes);
+        let mut signed_release = Value::Null;
+        for label in &committee[..threshold] {
+            signed_release = sign_release(label)?;
+        }
+        check(
+            signed_release["release"]["complete"] == false,
+            &format!(
+                "{} key holders alone cannot release the notes: the provider must sign too",
+                count(threshold)
+            ),
+        )?;
+        let signed_release = sign_release("provider")?;
+        check(
+            signed_release["release"]["complete"] == true,
+            "with the provider's signature the release is complete",
+        )?;
+        let release_txid_shown = signed_release["release"]["txid"]
+            .as_str()
+            .ok_or("no release txid")?
+            .to_owned();
+        println!("        release transaction: {release_txid_shown}");
+        let release_txid = Txid::from_str(&release_txid_shown)
+            .map_err(fail("release txid"))?
+            .to_byte_array();
+        // A note the carried pool holds: not one the open order holds.
+        let free_vout = (0..NOTES_PER_POOL as u32)
+            .find(|vout| {
+                !held_notes
+                    .iter()
+                    .any(|(txid, held)| *txid == renewal_txid_shown && *held == u64::from(*vout))
+            })
+            .ok_or("every note is held")?;
+        let first_note = PoolOutPointV1 {
+            txid: renewal_txid,
+            vout: free_vout,
+        };
+        let release_seen = chain.settle(|| {
+            let first = node1.get_spending_transaction(first_note).ok()??;
+            let second = node2.get_spending_transaction(first_note).ok()??;
+            (first.txid == release_txid && second.txid == release_txid).then_some(())
+        });
+        check(
+            release_seen.is_some(),
+            "both nodes accepted the release: the provider's and the key holders' signatures are valid on every note",
+        )?;
+        // No block takes it: the daemon puts out the same release at a higher
+        // fee, to the same address, and everyone signs again.
+        let bumped_exit = api3
+            .wait_for(
+                &format!("{full_path}/exit"),
+                REFUND_BUMP_AFTER_SECONDS + 12 * DAEMON_TICK_SECONDS,
+                |_, exit| {
+                    exit["release"]["txid"]
+                        .as_str()
+                        .is_some_and(|txid| txid != release_txid_shown)
+                        && exit["release"]["complete"] == false
+                },
+            )
+            .ok_or_else(|| {
+                format!(
+                    "the daemon did not replace the stuck release; daemon log:\n{}",
+                    daemon3.log_tail()
+                )
+            })?;
+        let bumped_release = &bumped_exit["release"];
+        let bumped_fee = bumped_release["miner_fee_sats"]
+            .as_u64()
+            .ok_or("no release fee")?;
+        check(
+            bumped_fee > release_fee
+                && bumped_release["released_sats"].as_u64()
+                    == Some(released_sats + release_fee - bumped_fee),
+            &format!(
+                "the release sat in no block, so the daemon put out the same release at a higher fee: {release_fee} -> {bumped_fee} sats"
+            ),
+        )?;
+        let bumped_sighashes: Vec<[u8; 32]> = bumped_release["sighashes"]
+            .as_array()
+            .ok_or("no release sighashes")?
+            .iter()
+            .map(|sighash| {
+                decode_hex(sighash.as_str().unwrap_or_default())
+                    .ok()
+                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                    .ok_or("a release sighash is not 32 bytes".to_owned())
+            })
+            .collect::<Step<_>>()?;
+        let mut resigned = Value::Null;
+        for label in committee[..threshold]
+            .iter()
+            .map(String::as_str)
+            .chain(["provider"])
+        {
+            resigned = sign_release_with(label, &bumped_sighashes)?;
+        }
+        check(
+            resigned["release"]["complete"] == true,
+            "the provider and the key holders sign the replacement release",
+        )?;
+        let release_txid_shown = resigned["release"]["txid"]
+            .as_str()
+            .ok_or("no release txid")?
+            .to_owned();
+        println!("        replacement release: {release_txid_shown}");
+        let release_txid = Txid::from_str(&release_txid_shown)
+            .map_err(fail("release txid"))?
+            .to_byte_array();
+        let replaced = chain.settle(|| {
+            let first = node1.get_spending_transaction(first_note).ok()??;
+            let second = node2.get_spending_transaction(first_note).ok()??;
+            (first.txid == release_txid && second.txid == release_txid).then_some(())
+        });
+        check(
+            replaced.is_some(),
+            "both nodes took the replacement release in place of the first",
+        )?;
+        chain.mine(REFUND_CONFIRMATIONS)?;
+        api3.wait_for(
             &format!("{full_path}/exit"),
-            REFUND_BUMP_AFTER_SECONDS + 12 * DAEMON_TICK_SECONDS,
-            |_, exit| {
-                exit["release"]["txid"]
-                    .as_str()
-                    .is_some_and(|txid| txid != release_txid_shown)
-                    && exit["release"]["complete"] == false
-            },
+            8 * DAEMON_TICK_SECONDS,
+            |_, exit| exit["release"]["released_at"].is_u64(),
         )
         .ok_or_else(|| {
             format!(
-                "the daemon did not replace the stuck release; daemon log:\n{}",
+                "the daemon did not record the release; daemon log:\n{}",
                 daemon3.log_tail()
             )
         })?;
-    let bumped_release = &bumped_exit["release"];
-    let bumped_fee = bumped_release["miner_fee_sats"]
-        .as_u64()
-        .ok_or("no release fee")?;
-    check(
-        bumped_fee > release_fee
-            && bumped_release["released_sats"].as_u64() == Some(released_sats + release_fee - bumped_fee),
-        &format!(
-            "the release sat in no block, so the daemon put out the same release at a higher fee: {release_fee} -> {bumped_fee} sats"
-        ),
-    )?;
-    let bumped_sighashes: Vec<[u8; 32]> = bumped_release["sighashes"]
-        .as_array()
-        .ok_or("no release sighashes")?
-        .iter()
-        .map(|sighash| {
-            decode_hex(sighash.as_str().unwrap_or_default())
-                .ok()
-                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-                .ok_or("a release sighash is not 32 bytes".to_owned())
-        })
-        .collect::<Step<_>>()?;
-    let mut resigned = Value::Null;
-    for label in committee[..threshold].iter().map(String::as_str).chain(["provider"]) {
-        resigned = sign_release_with(label, &bumped_sighashes)?;
-    }
-    check(
-        resigned["release"]["complete"] == true,
-        "the provider and the key holders sign the replacement release",
-    )?;
-    let release_txid_shown = resigned["release"]["txid"]
-        .as_str()
-        .ok_or("no release txid")?
-        .to_owned();
-    println!("        replacement release: {release_txid_shown}");
-    let release_txid = Txid::from_str(&release_txid_shown)
-        .map_err(fail("release txid"))?
-        .to_byte_array();
-    let replaced = chain.settle(|| {
-        let first = node1.get_spending_transaction(first_note).ok()??;
-        let second = node2.get_spending_transaction(first_note).ok()??;
-        (first.txid == release_txid && second.txid == release_txid).then_some(())
-    });
-    check(
-        replaced.is_some(),
-        "both nodes took the replacement release in place of the first",
-    )?;
-    chain.mine(REFUND_CONFIRMATIONS)?;
-    api3.wait_for(
-        &format!("{full_path}/exit"),
-        8 * DAEMON_TICK_SECONDS,
-        |_, exit| exit["release"]["released_at"].is_u64(),
-    )
-    .ok_or_else(|| {
-        format!(
-            "the daemon did not record the release; daemon log:\n{}",
-            daemon3.log_tail()
-        )
-    })?;
-    check(
-        true,
-        "six confirmations: the daemon records that the provider has left",
-    )?;
+        check(
+            true,
+            "six confirmations: the daemon records that the provider has left",
+        )?;
         release_txid_shown
     } else {
-    // Stages one and two: instead of paying itself, the provider moves its
-    // notes up a stage, to new key holders, adding coins of its own, in one
-    // transaction. The new notes are then registered as a new pool, linked
-    // to this one.
-    let (to_key_holders, to_threshold, to_stage) = if stage == 1 { (5, 4, 2) } else { (9, 6, 3) };
-    let to_committee: Vec<String> = (1..=to_key_holders)
-        .map(|n| format!("move-committee-{n}"))
-        .collect();
-    let to_operators: Vec<String> = (1..=to_key_holders)
-        .map(|n| format!("move-operator-{n}"))
-        .collect();
-    let to_profile = Block7KeyProfileV1 {
-        policy_version: BLOCK7_POLICY_VERSION_V1,
-        network: Network::Signet,
-        provider_key,
-        backup_key: keys.public("provider-backup"),
-        committee_keys: to_committee.iter().map(|label| keys.public(label)).collect(),
-    };
-    let to_tweak = keys.bytes("nums-move");
-    let to_descriptors = build_block7_state_descriptors_v1(
-        &to_profile.clone().validate().map_err(fail("new key profile"))?,
-        to_tweak,
-    )
-    .map_err(fail("new collateral descriptors"))?;
-    let to_script = decode_hex(&to_descriptors.c.script_pubkey_hex)?;
-    // The provider's coins for the top-up and the fee.
-    let coin_address = chain.wallet.new_address()?;
-    let coin_txid = chain
-        .wallet
-        .call(true, &["sendtoaddress", &coin_address, "0.01500000"])?;
-    chain.mine(REFUND_CONFIRMATIONS)?;
-    let coin_tx: Transaction =
-        deserialize(&chain.wallet.raw_transaction(&coin_txid)?).map_err(fail("coin tx"))?;
-    let coin_vout = coin_tx
-        .output
-        .iter()
-        .position(|output| output.value.to_sat() == 1_500_000)
-        .ok_or("the provider's coin is not in its transaction")?;
-    let change_address = chain.wallet.new_address()?;
-    let change_script = Address::from_str(&change_address)
-        .map_err(fail("change address"))?
-        .assume_checked()
-        .script_pubkey();
-    let move_route = format!("{full_path}/exit/move");
-    let move_body = json!({
-        "target_script_pubkey_hex": hex(&to_script),
-        "target_key_holders": to_key_holders,
-        "inputs": [{"txid": coin_txid, "vout": coin_vout}],
-        "change_script_pubkey_hex": hex(change_script.as_bytes()),
-    });
-    let (move_code, opened) = api3.post_signed(&move_route, &move_body, &keys.secret("provider"))?;
-    if move_code != 201 {
-        return Err(format!(
-            "the move was not opened: {move_code} {opened}\ndaemon log:\n{}",
-            daemon3.log_tail()
-        ));
-    }
-    let release = &opened["release"];
-    let moving = &opened["move"];
-    let move_sighashes: Vec<[u8; 32]> = release["sighashes"]
-        .as_array()
-        .ok_or("no move sighashes")?
-        .iter()
-        .map(|sighash| {
-            decode_hex(sighash.as_str().unwrap_or_default())
-                .ok()
-                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-                .ok_or("a move sighash is not 32 bytes".to_owned())
-        })
-        .collect::<Step<_>>()?;
-    let note_inputs = moving["note_inputs"].as_u64().ok_or("no note inputs")? as usize;
-    // Stages two and three both start at 2,000,000 sats.
-    let to_sats: u64 = 2_000_000;
-    check(
-        move_sighashes.len() == note_inputs
-            && note_inputs == NOTES_PER_POOL - held_notes.len()
-            && release["released_sats"].as_u64() == Some(to_sats)
-            && moving["target_key_holders"] == to_key_holders,
-        &format!(
-            "the window is over and nothing is open: one transaction moves the {note_inputs} notes and the provider's coin to twenty notes of {} sats under {} new key holders, stage {to_stage}",
-            sats(to_sats / 20),
-            count(to_key_holders)
-        ),
-    )?;
-    let unsigned_move: Transaction = deserialize(&decode_hex(
-        release["raw_transaction_hex"].as_str().ok_or("no move transaction")?,
-    )?)
-    .map_err(fail("move transaction"))?;
-    let sign_move = |label: &str| -> Step<Value> {
-        let keypair = Keypair::from_secret_key(&secp, &keys.secret(label));
-        let signatures: Vec<String> = move_sighashes
+        // Stages one and two: instead of paying itself, the provider moves its
+        // notes up a stage, to new key holders, adding coins of its own, in one
+        // transaction. The new notes are then registered as a new pool, linked
+        // to this one.
+        let (to_key_holders, to_threshold, to_stage) =
+            if stage == 1 { (5, 4, 2) } else { (9, 6, 3) };
+        let to_committee: Vec<String> = (1..=to_key_holders)
+            .map(|n| format!("move-committee-{n}"))
+            .collect();
+        let to_operators: Vec<String> = (1..=to_key_holders)
+            .map(|n| format!("move-operator-{n}"))
+            .collect();
+        let to_profile = Block7KeyProfileV1 {
+            policy_version: BLOCK7_POLICY_VERSION_V1,
+            network: Network::Signet,
+            provider_key,
+            backup_key: keys.public("provider-backup"),
+            committee_keys: to_committee
+                .iter()
+                .map(|label| keys.public(label))
+                .collect(),
+        };
+        let to_tweak = keys.bytes("nums-move");
+        let to_descriptors = build_block7_state_descriptors_v1(
+            &to_profile
+                .clone()
+                .validate()
+                .map_err(fail("new key profile"))?,
+            to_tweak,
+        )
+        .map_err(fail("new collateral descriptors"))?;
+        let to_script = decode_hex(&to_descriptors.c.script_pubkey_hex)?;
+        // The provider's coins for the top-up and the fee.
+        let coin_address = chain.wallet.new_address()?;
+        let coin_txid = chain
+            .wallet
+            .call(true, &["sendtoaddress", &coin_address, "0.01500000"])?;
+        chain.mine(REFUND_CONFIRMATIONS)?;
+        let coin_tx: Transaction =
+            deserialize(&chain.wallet.raw_transaction(&coin_txid)?).map_err(fail("coin tx"))?;
+        let coin_vout = coin_tx
+            .output
+            .iter()
+            .position(|output| output.value.to_sat() == 1_500_000)
+            .ok_or("the provider's coin is not in its transaction")?;
+        let change_address = chain.wallet.new_address()?;
+        let change_script = Address::from_str(&change_address)
+            .map_err(fail("change address"))?
+            .assume_checked()
+            .script_pubkey();
+        let move_route = format!("{full_path}/exit/move");
+        let move_body = json!({
+            "target_script_pubkey_hex": hex(&to_script),
+            "target_key_holders": to_key_holders,
+            "inputs": [{"txid": coin_txid, "vout": coin_vout}],
+            "change_script_pubkey_hex": hex(change_script.as_bytes()),
+        });
+        let (move_code, opened) =
+            api3.post_signed(&move_route, &move_body, &keys.secret("provider"))?;
+        if move_code != 201 {
+            return Err(format!(
+                "the move was not opened: {move_code} {opened}\ndaemon log:\n{}",
+                daemon3.log_tail()
+            ));
+        }
+        let release = &opened["release"];
+        let moving = &opened["move"];
+        let move_sighashes: Vec<[u8; 32]> = release["sighashes"]
+            .as_array()
+            .ok_or("no move sighashes")?
             .iter()
             .map(|sighash| {
-                hex(&secp
-                    .sign_schnorr_no_aux_rand(&secp256k1::Message::from_digest(*sighash), &keypair)
-                    .serialize())
+                decode_hex(sighash.as_str().unwrap_or_default())
+                    .ok()
+                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                    .ok_or("a move sighash is not 32 bytes".to_owned())
             })
-            .collect();
-        api3.post(
-            &format!("{full_path}/exit/signatures"),
-            &json!({
-                "committee_key_hex": hex(&keys.public(label)),
-                "signatures_hex": signatures,
-            }),
-            202,
-        )
-    };
-    let mut signed_move = Value::Null;
-    for label in committee[..threshold].iter().map(String::as_str).chain(["provider"]) {
-        signed_move = sign_move(label)?;
-    }
-    check(
-        signed_move["release"]["complete"] == true
-            && signed_move["release"]["signed_transaction_hex"].is_null(),
-        "the old key holders and the provider signed the notes; the move waits for the provider's own coin",
-    )?;
-    // The provider's wallet signs its own coin, as for a top-up; the notes
-    // it cannot sign.
-    let psbt = chain.wallet.call(
-        false,
-        &["converttopsbt", release["raw_transaction_hex"].as_str().ok_or("no move transaction")?],
-    )?;
-    let psbt = chain.wallet.call(false, &["utxoupdatepsbt", &psbt])?;
-    let processed: Value =
-        serde_json::from_str(&chain.wallet.call(true, &["walletprocesspsbt", &psbt])?)
-            .map_err(fail("wallet answer"))?;
-    let decoded: Value = serde_json::from_str(
-        &chain
-            .wallet
-            .call(false, &["decodepsbt", field(&processed, "psbt")?])?,
-    )
-    .map_err(fail("decoded PSBT"))?;
-    let mut witnesses = Vec::new();
-    for index in note_inputs..unsigned_move.input.len() {
-        let signed_input = &decoded["inputs"][index];
-        let witness: Vec<String> = match signed_input["final_scriptwitness"].as_array() {
-            Some(items) => items
-                .iter()
-                .filter_map(|item| item.as_str().map(str::to_owned))
-                .collect(),
-            None => signed_input["partial_signatures"]
-                .as_object()
-                .and_then(|signatures| signatures.iter().next())
-                .and_then(|(public_key, signature)| {
-                    Some(vec![signature.as_str()?.to_owned(), public_key.clone()])
-                })
-                .ok_or_else(|| format!("the wallet did not sign its coin: {signed_input}"))?,
-        };
-        witnesses.push(json!({"index": index, "witness": witness}));
-    }
-    let (witness_code, with_witness) = api3.post_signed(
-        &format!("{move_route}/witnesses"),
-        &json!({"inputs": witnesses}),
-        &keys.secret("provider"),
-    )?;
-    check(
-        witness_code == 202 && with_witness["release"]["signed_transaction_hex"].is_string(),
-        "the provider sends its coin's witness: the move is ready",
-    )?;
-    let release_txid_shown = with_witness["release"]["txid"]
-        .as_str()
-        .ok_or("no move txid")?
-        .to_owned();
-    println!("        move transaction: {release_txid_shown}");
-    let move_txid = Txid::from_str(&release_txid_shown)
-        .map_err(fail("move txid"))?
-        .to_byte_array();
-    let first_note = PoolOutPointV1 {
-        txid: unsigned_move.input[0].previous_output.txid.to_byte_array(),
-        vout: unsigned_move.input[0].previous_output.vout,
-    };
-    let move_seen = chain.settle(|| {
-        let first = node1.get_spending_transaction(first_note).ok()??;
-        let second = node2.get_spending_transaction(first_note).ok()??;
-        (first.txid == move_txid && second.txid == move_txid).then_some(())
-    });
-    check(
-        move_seen.is_some(),
-        "both nodes accepted the move: the key holders', the provider's and its coin's signatures are valid",
-    )?;
-    chain.mine(REFUND_CONFIRMATIONS)?;
-    api3.wait_for(
-        &format!("{full_path}/exit"),
-        8 * DAEMON_TICK_SECONDS,
-        |_, exit| exit["release"]["released_at"].is_u64(),
-    )
-    .ok_or_else(|| {
-        format!(
-            "the daemon did not record the move; daemon log:\n{}",
-            daemon3.log_tail()
-        )
-    })?;
-    check(true, "six confirmations: the old pool is closed for good")?;
-    // The new key holders' seats, and the new pool registered from the
-    // moved notes like any other.
-    for label in &to_operators {
-        let record = SignedProviderAdmissionV1::sign(
-            ProviderAdmissionV1 {
-                chain_genesis_hash: chain_id,
-                provider_key: keys.public(label),
-                registrar_key: standby_key,
-                identity_commitment: keys.bytes(&format!("identity-{label}")),
-                registered_at: started - 60,
-                valid_until: started + 30 * 86_400,
-            },
-            &keys.secret(label),
-            &standby_secret,
-        )
-        .map_err(fail("provider admission"))?;
-        api3.post(
-            "/v1/providers",
-            &json!({"record_hex": hex(&record.encode().map_err(fail("encode admission"))?)}),
-            201,
+            .collect::<Step<_>>()?;
+        let note_inputs = moving["note_inputs"].as_u64().ok_or("no note inputs")? as usize;
+        // Stages two and three both start at 2,000,000 sats.
+        let to_sats: u64 = 2_000_000;
+        check(
+            move_sighashes.len() == note_inputs
+                && note_inputs == NOTES_PER_POOL - held_notes.len()
+                && release["released_sats"].as_u64() == Some(to_sats)
+                && moving["target_key_holders"] == to_key_holders,
+            &format!(
+                "the window is over and nothing is open: one transaction moves the {note_inputs} notes and the provider's coin to twenty notes of {} sats under {} new key holders, stage {to_stage}",
+                sats(to_sats / 20),
+                count(to_key_holders)
+            ),
         )?;
-    }
-    let to_seats: Vec<String> = to_operators
-        .iter()
-        .zip(&to_committee)
-        .map(|(operator, committee_key)| {
-            SignedCommitteeSeatV1::sign(
-                CommitteeSeatV1 {
-                    chain_genesis_hash: chain_id,
-                    pool_provider_key: provider_key,
-                    operator_key: keys.public(operator),
-                    committee_key: keys.public(committee_key),
-                    class: SeatHolderClass::Provider,
-                    issued_at: started - 30,
-                },
-                &keys.secret(operator),
-                &keys.secret(committee_key),
-            )
-            .map_err(fail("committee seat"))
-            .and_then(|seat| seat.encode().map(|bytes| hex(&bytes)).map_err(fail("encode seat")))
-        })
-        .collect::<Step<_>>()?;
-    let to_seats_file = work_dir.join(format!("absl-daemon-run-{started}-moved-seats.txt"));
-    std::fs::write(&to_seats_file, to_seats.join("\n")).map_err(fail("seats file"))?;
-    let to_entry_file = work_dir.join(format!("absl-daemon-run-{started}-moved-pool.json"));
-    let built = abslctl(
-        &[
-            "pool-entry".to_owned(),
-            "--provider-key".to_owned(),
-            hex(&provider_key),
-            "--backup-key".to_owned(),
-            hex(&to_profile.backup_key),
-            "--committee-keys".to_owned(),
-            to_profile
-                .committee_keys
+        let unsigned_move: Transaction = deserialize(&decode_hex(
+            release["raw_transaction_hex"]
+                .as_str()
+                .ok_or("no move transaction")?,
+        )?)
+        .map_err(fail("move transaction"))?;
+        let sign_move = |label: &str| -> Step<Value> {
+            let keypair = Keypair::from_secret_key(&secp, &keys.secret(label));
+            let signatures: Vec<String> = move_sighashes
                 .iter()
-                .map(|key| hex(key))
-                .collect::<Vec<_>>()
-                .join(","),
-            "--nums-tweak".to_owned(),
-            hex(&to_tweak),
-            "--chain-genesis".to_owned(),
-            hex(&chain_id),
-            "--funding-tx".to_owned(),
-            hex(&chain.wallet.raw_transaction(&release_txid_shown)?),
-            "--seats".to_owned(),
-            to_seats_file.display().to_string(),
-            "--out".to_owned(),
-            to_entry_file.display().to_string(),
-        ],
-        &[],
-    )?;
-    if !built.status.success() {
-        return Err(format!(
-            "abslctl pool-entry failed for the moved notes: {}",
-            String::from_utf8_lossy(&built.stderr).trim()
-        ));
-    }
-    let registered = abslctl(
-        &[
-            "register-pool".to_owned(),
-            "--pool".to_owned(),
-            to_entry_file.display().to_string(),
-            "--fee-reserve".to_owned(),
-            fee_reserve.to_string(),
-            "--daemon".to_owned(),
-            format!("https://{standby_bind}"),
-        ],
-        &[("ABSL_SEQUENCER_KEY_FILE", standby_key_file.as_path())],
-    )?;
-    for line in String::from_utf8_lossy(&registered.stdout).lines() {
-        println!("        | {line}");
-    }
-    if !registered.status.success() {
-        return Err(format!(
-            "abslctl register-pool failed for the moved notes: {}\nstandby log:\n{}",
-            String::from_utf8_lossy(&registered.stderr).trim(),
-            daemon3.log_tail()
-        ));
-    }
-    let (_, old_status) = api3.get(&format!("{full_path}/status"))?;
-    let moved_to = field(&old_status, "moved_to_pool_id")?.to_owned();
-    let (new_code, new_status) = api3.get(&format!("/v1/pools/{moved_to}/status"))?;
-    check(
-        new_code == 200
-            && new_status["moved_from_pool_id"] == full_hex
-            && new_status["collateral_sats"] == to_sats
-            && new_status["collateral_verified"] == true
-            && new_status["committee"]["signatures_needed"] == to_threshold
-            && new_status["committee"]["stage"] == to_stage,
-        &format!(
-            "the moved notes are a new pool at stage {to_stage}, {} sats under {} key holders, {} of whom sign; it is linked to the pool it came from",
-            sats(to_sats),
-            count(to_key_holders),
-            count(to_threshold)
-        ),
-    )?;
-    let _ = &release_body;
+                .map(|sighash| {
+                    hex(&secp
+                        .sign_schnorr_no_aux_rand(
+                            &secp256k1::Message::from_digest(*sighash),
+                            &keypair,
+                        )
+                        .serialize())
+                })
+                .collect();
+            api3.post(
+                &format!("{full_path}/exit/signatures"),
+                &json!({
+                    "committee_key_hex": hex(&keys.public(label)),
+                    "signatures_hex": signatures,
+                }),
+                202,
+            )
+        };
+        let mut signed_move = Value::Null;
+        for label in committee[..threshold]
+            .iter()
+            .map(String::as_str)
+            .chain(["provider"])
+        {
+            signed_move = sign_move(label)?;
+        }
+        check(
+            signed_move["release"]["complete"] == true
+                && signed_move["release"]["signed_transaction_hex"].is_null(),
+            "the old key holders and the provider signed the notes; the move waits for the provider's own coin",
+        )?;
+        // The provider's wallet signs its own coin, as for a top-up; the notes
+        // it cannot sign.
+        let psbt = chain.wallet.call(
+            false,
+            &[
+                "converttopsbt",
+                release["raw_transaction_hex"]
+                    .as_str()
+                    .ok_or("no move transaction")?,
+            ],
+        )?;
+        let psbt = chain.wallet.call(false, &["utxoupdatepsbt", &psbt])?;
+        let processed: Value =
+            serde_json::from_str(&chain.wallet.call(true, &["walletprocesspsbt", &psbt])?)
+                .map_err(fail("wallet answer"))?;
+        let decoded: Value = serde_json::from_str(
+            &chain
+                .wallet
+                .call(false, &["decodepsbt", field(&processed, "psbt")?])?,
+        )
+        .map_err(fail("decoded PSBT"))?;
+        let mut witnesses = Vec::new();
+        for index in note_inputs..unsigned_move.input.len() {
+            let signed_input = &decoded["inputs"][index];
+            let witness: Vec<String> = match signed_input["final_scriptwitness"].as_array() {
+                Some(items) => items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect(),
+                None => signed_input["partial_signatures"]
+                    .as_object()
+                    .and_then(|signatures| signatures.iter().next())
+                    .and_then(|(public_key, signature)| {
+                        Some(vec![signature.as_str()?.to_owned(), public_key.clone()])
+                    })
+                    .ok_or_else(|| format!("the wallet did not sign its coin: {signed_input}"))?,
+            };
+            witnesses.push(json!({"index": index, "witness": witness}));
+        }
+        let (witness_code, with_witness) = api3.post_signed(
+            &format!("{move_route}/witnesses"),
+            &json!({"inputs": witnesses}),
+            &keys.secret("provider"),
+        )?;
+        check(
+            witness_code == 202 && with_witness["release"]["signed_transaction_hex"].is_string(),
+            "the provider sends its coin's witness: the move is ready",
+        )?;
+        let release_txid_shown = with_witness["release"]["txid"]
+            .as_str()
+            .ok_or("no move txid")?
+            .to_owned();
+        println!("        move transaction: {release_txid_shown}");
+        let move_txid = Txid::from_str(&release_txid_shown)
+            .map_err(fail("move txid"))?
+            .to_byte_array();
+        let first_note = PoolOutPointV1 {
+            txid: unsigned_move.input[0].previous_output.txid.to_byte_array(),
+            vout: unsigned_move.input[0].previous_output.vout,
+        };
+        let move_seen = chain.settle(|| {
+            let first = node1.get_spending_transaction(first_note).ok()??;
+            let second = node2.get_spending_transaction(first_note).ok()??;
+            (first.txid == move_txid && second.txid == move_txid).then_some(())
+        });
+        check(
+            move_seen.is_some(),
+            "both nodes accepted the move: the key holders', the provider's and its coin's signatures are valid",
+        )?;
+        chain.mine(REFUND_CONFIRMATIONS)?;
+        api3.wait_for(
+            &format!("{full_path}/exit"),
+            8 * DAEMON_TICK_SECONDS,
+            |_, exit| exit["release"]["released_at"].is_u64(),
+        )
+        .ok_or_else(|| {
+            format!(
+                "the daemon did not record the move; daemon log:\n{}",
+                daemon3.log_tail()
+            )
+        })?;
+        check(true, "six confirmations: the old pool is closed for good")?;
+        // The new key holders' seats, and the new pool registered from the
+        // moved notes like any other.
+        for label in &to_operators {
+            let record = SignedProviderAdmissionV1::sign(
+                ProviderAdmissionV1 {
+                    chain_genesis_hash: chain_id,
+                    provider_key: keys.public(label),
+                    registrar_key: standby_key,
+                    identity_commitment: keys.bytes(&format!("identity-{label}")),
+                    registered_at: started - 60,
+                    valid_until: started + 30 * 86_400,
+                },
+                &keys.secret(label),
+                &standby_secret,
+            )
+            .map_err(fail("provider admission"))?;
+            api3.post(
+                "/v1/providers",
+                &json!({"record_hex": hex(&record.encode().map_err(fail("encode admission"))?)}),
+                201,
+            )?;
+        }
+        let to_seats: Vec<String> = to_operators
+            .iter()
+            .zip(&to_committee)
+            .map(|(operator, committee_key)| {
+                SignedCommitteeSeatV1::sign(
+                    CommitteeSeatV1 {
+                        chain_genesis_hash: chain_id,
+                        pool_provider_key: provider_key,
+                        operator_key: keys.public(operator),
+                        committee_key: keys.public(committee_key),
+                        class: SeatHolderClass::Provider,
+                        issued_at: started - 30,
+                    },
+                    &keys.secret(operator),
+                    &keys.secret(committee_key),
+                )
+                .map_err(fail("committee seat"))
+                .and_then(|seat| {
+                    seat.encode()
+                        .map(|bytes| hex(&bytes))
+                        .map_err(fail("encode seat"))
+                })
+            })
+            .collect::<Step<_>>()?;
+        let to_seats_file = work_dir.join(format!("absl-daemon-run-{started}-moved-seats.txt"));
+        std::fs::write(&to_seats_file, to_seats.join("\n")).map_err(fail("seats file"))?;
+        let to_entry_file = work_dir.join(format!("absl-daemon-run-{started}-moved-pool.json"));
+        let built = abslctl(
+            &[
+                "pool-entry".to_owned(),
+                "--provider-key".to_owned(),
+                hex(&provider_key),
+                "--backup-key".to_owned(),
+                hex(&to_profile.backup_key),
+                "--committee-keys".to_owned(),
+                to_profile
+                    .committee_keys
+                    .iter()
+                    .map(|key| hex(key))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                "--nums-tweak".to_owned(),
+                hex(&to_tweak),
+                "--chain-genesis".to_owned(),
+                hex(&chain_id),
+                "--funding-tx".to_owned(),
+                hex(&chain.wallet.raw_transaction(&release_txid_shown)?),
+                "--seats".to_owned(),
+                to_seats_file.display().to_string(),
+                "--out".to_owned(),
+                to_entry_file.display().to_string(),
+            ],
+            &[],
+        )?;
+        if !built.status.success() {
+            return Err(format!(
+                "abslctl pool-entry failed for the moved notes: {}",
+                String::from_utf8_lossy(&built.stderr).trim()
+            ));
+        }
+        let registered = abslctl(
+            &[
+                "register-pool".to_owned(),
+                "--pool".to_owned(),
+                to_entry_file.display().to_string(),
+                "--fee-reserve".to_owned(),
+                fee_reserve.to_string(),
+                "--daemon".to_owned(),
+                format!("https://{standby_bind}"),
+            ],
+            &[("ABSL_SEQUENCER_KEY_FILE", standby_key_file.as_path())],
+        )?;
+        for line in String::from_utf8_lossy(&registered.stdout).lines() {
+            println!("        | {line}");
+        }
+        if !registered.status.success() {
+            return Err(format!(
+                "abslctl register-pool failed for the moved notes: {}\nstandby log:\n{}",
+                String::from_utf8_lossy(&registered.stderr).trim(),
+                daemon3.log_tail()
+            ));
+        }
+        let (_, old_status) = api3.get(&format!("{full_path}/status"))?;
+        let moved_to = field(&old_status, "moved_to_pool_id")?.to_owned();
+        let (new_code, new_status) = api3.get(&format!("/v1/pools/{moved_to}/status"))?;
+        check(
+            new_code == 200
+                && new_status["moved_from_pool_id"] == full_hex
+                && new_status["collateral_sats"] == to_sats
+                && new_status["collateral_verified"] == true
+                && new_status["committee"]["signatures_needed"] == to_threshold
+                && new_status["committee"]["stage"] == to_stage,
+            &format!(
+                "the moved notes are a new pool at stage {to_stage}, {} sats under {} key holders, {} of whom sign; it is linked to the pool it came from",
+                sats(to_sats),
+                count(to_key_holders),
+                count(to_threshold)
+            ),
+        )?;
+        let _ = &release_body;
         release_txid_shown
     };
 
@@ -4986,7 +5186,11 @@ fn run() -> Step<()> {
     println!("  standby key           {}", hex(&standby_key));
     println!(
         "  {}          {release_txid_shown}",
-        if stage == 3 { "exit release" } else { "stage move  " }
+        if stage == 3 {
+            "exit release"
+        } else {
+            "stage move  "
+        }
     );
     println!("  ledger database       {}", database.display());
     println!("  daemon log            {}", daemon_log.display());

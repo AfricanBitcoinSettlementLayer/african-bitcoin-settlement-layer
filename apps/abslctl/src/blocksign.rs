@@ -16,6 +16,13 @@
 //! does not record can send it here too (`POST /v1/appeals`); the key holder
 //! hands it to the service and refuses blocks until it is in the record.
 //!
+//! It pins the pool's judging log (`ABSL-JLOG/1`) too, and checks it: the
+//! log may not be rewritten, new entries must be dated as it saw them, and
+//! each decision must be the votes logged for its round. A judge whose vote
+//! the service does not record can send it here (`POST /v1/votes`); the key
+//! holder hands it on and refuses blocks once the log shows that vote should
+//! have been counted and was not.
+//!
 //! The committee key is unlocked once, when the command starts.
 
 use std::{
@@ -42,7 +49,12 @@ use absl_protocol::{
 use secp256k1::{Keypair, Secp256k1, SecretKey};
 use serde_json::{Value, json};
 
-use crate::{daemon_flag, decode_hex, flag, hex, refuse_unknown, request};
+use crate::{
+    blockvotes::{self, Votes},
+    daemon_flag, decode_hex, flag, hex,
+    judgelist::{self, Payers},
+    refuse_unknown, request,
+};
 
 fn now() -> u64 {
     SystemTime::now()
@@ -75,13 +87,22 @@ struct Appeal {
 type Appeals = Arc<Mutex<HashMap<[u8; 32], Appeal>>>;
 
 /// Answer payers who send an order: `POST /v1/waiting {"record_hex"}`.
-fn listen(address: &str, chain: [u8; 32], inbox: Inbox, appeals: Appeals) -> Result<(), String> {
-    let listener =
-        TcpListener::bind(address).map_err(|error| format!("cannot listen on {address}: {error}"))?;
+fn listen(
+    address: &str,
+    chain: [u8; 32],
+    inbox: Inbox,
+    appeals: Appeals,
+    votes: Votes,
+    payers: Payers,
+) -> Result<(), String> {
+    let listener = TcpListener::bind(address)
+        .map_err(|error| format!("cannot listen on {address}: {error}"))?;
     spawn(move || {
         for stream in listener.incoming().flatten() {
             let inbox = inbox.clone();
             let appeals = appeals.clone();
+            let votes = votes.clone();
+            let payers = payers.clone();
             spawn(move || {
                 let mut stream = stream;
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -112,7 +133,7 @@ fn listen(address: &str, chain: [u8; 32], inbox: Inbox, appeals: Appeals) -> Res
                     }
                 }
                 let text = String::from_utf8_lossy(&buffer).into_owned();
-                let (code, answer) = handle(&text, chain, &inbox, &appeals);
+                let (code, answer) = handle(&text, chain, &inbox, &appeals, &votes, &payers);
                 let body = answer.to_string();
                 let _ = write!(
                     stream,
@@ -126,14 +147,23 @@ fn listen(address: &str, chain: [u8; 32], inbox: Inbox, appeals: Appeals) -> Res
     Ok(())
 }
 
-fn handle(text: &str, chain: [u8; 32], inbox: &Inbox, appeals: &Appeals) -> (u16, Value) {
+fn handle(
+    text: &str,
+    chain: [u8; 32],
+    inbox: &Inbox,
+    appeals: &Appeals,
+    votes: &Votes,
+    payers: &Payers,
+) -> (u16, Value) {
     let first = text.lines().next().unwrap_or_default();
     let is_order = first.starts_with("POST /v1/waiting ");
     let is_appeal = first.starts_with("POST /v1/appeals ");
-    if !is_order && !is_appeal {
+    let is_vote = first.starts_with("POST /v1/votes ");
+    let is_payer = first.starts_with("POST /v1/payers ");
+    if !is_order && !is_appeal && !is_vote && !is_payer {
         return (
             404,
-            json!({"error": "send orders with POST /v1/waiting and appeals with POST /v1/appeals"}),
+            json!({"error": "send orders with POST /v1/waiting, appeals with POST /v1/appeals, judges' votes with POST /v1/votes and payer registrations missing from a judge list with POST /v1/payers"}),
         );
     }
     let body = text.split_once("\r\n\r\n").map_or("", |(_, body)| body);
@@ -143,6 +173,18 @@ fn handle(text: &str, chain: [u8; 32], inbox: &Inbox, appeals: &Appeals) -> (u16
     else {
         return (400, json!({"error": "expected {\"record_hex\": ...}"}));
     };
+    if is_payer {
+        return match judgelist::keep_payer(&record, chain, payers, now()) {
+            Ok(()) => (202, json!({"kept": true})),
+            Err(reason) => (400, json!({"error": reason})),
+        };
+    }
+    if is_vote {
+        return match blockvotes::keep_vote(&record, chain, votes, now()) {
+            Ok(()) => (202, json!({"kept": true})),
+            Err(reason) => (400, json!({"error": reason})),
+        };
+    }
     if is_appeal {
         let Some(action) =
             decode_hex(&record).and_then(|bytes| PoolOrderActionV1::decode(&bytes).ok())
@@ -167,12 +209,16 @@ fn handle(text: &str, chain: [u8; 32], inbox: &Inbox, appeals: &Appeals) -> (u16
         });
         return (202, json!({"kept": true}));
     }
-    let Some(intent) = decode_hex(&record).and_then(|bytes| SignedOrderIntentV1::decode(&bytes).ok())
+    let Some(intent) =
+        decode_hex(&record).and_then(|bytes| SignedOrderIntentV1::decode(&bytes).ok())
     else {
         return (400, json!({"error": "not a signed order"}));
     };
     if intent.intent.chain_genesis_hash != chain || intent.verify_at(now()).is_err() {
-        return (400, json!({"error": "the order is for another chain or no longer valid"}));
+        return (
+            400,
+            json!({"error": "the order is for another chain or no longer valid"}),
+        );
     }
     let Ok(mut inbox) = inbox.lock() else {
         return (500, json!({"error": "busy"}));
@@ -245,15 +291,28 @@ fn round(
     committee_key: [u8; 32],
     inbox: &Inbox,
     appeals: &Appeals,
+    votes: &Votes,
+    payers: &Payers,
     state: &mut Value,
 ) -> Result<String, String> {
-    let entry_pool = entry["pool_id"].as_str().ok_or("the entry has no pool_id")?;
-    let start = state["latest_pool"].as_str().unwrap_or(entry_pool).to_owned();
+    let entry_pool = entry["pool_id"]
+        .as_str()
+        .ok_or("the entry has no pool_id")?;
+    let start = state["latest_pool"]
+        .as_str()
+        .unwrap_or(entry_pool)
+        .to_owned();
     let pool = latest_pool(service, &start)?;
     state["latest_pool"] = json!(pool);
     let at = now();
     // Orders the service lists as waiting, as first seen by this key holder.
-    let (code, waiting) = request("GET", service, &format!("/v1/pools/{pool}/waiting"), &[], "")?;
+    let (code, waiting) = request(
+        "GET",
+        service,
+        &format!("/v1/pools/{pool}/waiting"),
+        &[],
+        "",
+    )?;
     if code != 200 {
         return Err(format!("the waiting orders answered HTTP {code}"));
     }
@@ -284,11 +343,17 @@ fn round(
         let id = order.intent.intent.order_id;
         let order_pool = hex(&order.intent.intent.pool_id);
         if answered(service, &order_pool, &id) || answered(service, &pool, &id) {
-            inbox.lock().map_err(|_| "the inbox is unusable")?.remove(&id);
+            inbox
+                .lock()
+                .map_err(|_| "the inbox is unusable")?
+                .remove(&id);
             continue;
         }
         if order.intent.expires_at < at {
-            inbox.lock().map_err(|_| "the inbox is unusable")?.remove(&id);
+            inbox
+                .lock()
+                .map_err(|_| "the inbox is unusable")?
+                .remove(&id);
             continue;
         }
         if !order.handed_over {
@@ -300,12 +365,19 @@ fn round(
                 &json!({"record_hex": order.hex}).to_string(),
             )?;
             if code == 202 || code == 409 {
-                if let Some(kept) = inbox.lock().map_err(|_| "the inbox is unusable")?.get_mut(&id) {
+                if let Some(kept) = inbox
+                    .lock()
+                    .map_err(|_| "the inbox is unusable")?
+                    .get_mut(&id)
+                {
                     kept.handed_over = true;
                 }
                 notes.push(format!("handed order {} to the service", &hex(&id)[..12]));
             } else {
-                inbox.lock().map_err(|_| "the inbox is unusable")?.remove(&id);
+                inbox
+                    .lock()
+                    .map_err(|_| "the inbox is unusable")?
+                    .remove(&id);
                 notes.push(format!(
                     "the service refused order {} (HTTP {code}): {}",
                     &hex(&id)[..12],
@@ -314,7 +386,9 @@ fn round(
                 continue;
             }
         }
-        let entry = known.entry(hex(&id)).or_insert((order.first_seen, order.intent.expires_at));
+        let entry = known
+            .entry(hex(&id))
+            .or_insert((order.first_seen, order.intent.expires_at));
         entry.0 = entry.0.min(order.first_seen);
     }
     // Appeals payers sent here: hand each to the service once.
@@ -340,12 +414,19 @@ fn round(
             &[],
             &json!({"record_hex": appeal.hex}).to_string(),
         )?;
-        if let Some(kept) = appeals.lock().map_err(|_| "the appeals are unusable")?.get_mut(&id) {
+        if let Some(kept) = appeals
+            .lock()
+            .map_err(|_| "the appeals are unusable")?
+            .get_mut(&id)
+        {
             kept.handed_over = true;
             kept.accepted = code == 201;
         }
         if code == 201 {
-            notes.push(format!("handed the appeal on order {} to the service", &hex(&id)[..12]));
+            notes.push(format!(
+                "handed the appeal on order {} to the service",
+                &hex(&id)[..12]
+            ));
         } else {
             notes.push(format!(
                 "the service refused the appeal on order {} (HTTP {code}): {}",
@@ -354,33 +435,54 @@ fn round(
             ));
         }
     }
+    // Votes judges sent here: hand each to the service until it records it.
+    blockvotes::hand_over(service, votes, at, &mut notes)?;
     let notes = if notes.is_empty() {
         String::new()
     } else {
         format!("; {}", notes.join("; "))
     };
     // The block waiting for the key holders.
-    let (code, proposal) = request("GET", service, &format!("/v1/pools/{pool}/proposal"), &[], "")?;
+    let (code, proposal) = request(
+        "GET",
+        service,
+        &format!("/v1/pools/{pool}/proposal"),
+        &[],
+        "",
+    )?;
     if code == 404 {
-        return Ok(format!("WAITING no block to sign; {} order(s) waiting{notes}", known.len()));
+        return Ok(format!(
+            "WAITING no block to sign; {} order(s) waiting{notes}",
+            known.len()
+        ));
     }
     if code != 200 {
         return Err(format!("the proposal answered HTTP {code}"));
     }
     let block = SignedPoolBlockV1::decode(
-        &decode_hex(proposal["block_hex"].as_str().ok_or("the proposal has no block")?)
-            .ok_or("the proposal's block is not hex")?,
+        &decode_hex(
+            proposal["block_hex"]
+                .as_str()
+                .ok_or("the proposal has no block")?,
+        )
+        .ok_or("the proposal's block is not hex")?,
     )
     .map_err(|_| "the proposal is not a valid signed block")?;
     let body = &block.block;
     let hash = body.block_hash().map_err(|error| error.to_string())?;
     let hash_hex = hex(&hash);
     if hex(&body.pool_id) != pool || body.chain_genesis_hash != chain {
-        return Ok(format!("REFUSED block {}: it is for another pool", body.sequence));
+        return Ok(format!(
+            "REFUSED block {}: it is for another pool",
+            body.sequence
+        ));
     }
     let (_, sequencer) = request("GET", service, "/v1/sequencer", &[], "")?;
     if sequencer["sequencer_key"].as_str() != Some(hex(&body.sequencer_key).as_str()) {
-        return Ok(format!("REFUSED block {}: not signed by the service's key", body.sequence));
+        return Ok(format!(
+            "REFUSED block {}: not signed by the service's key",
+            body.sequence
+        ));
     }
     // It must follow the block the service stored before it.
     let previous = if body.sequence == 1 {
@@ -394,7 +496,10 @@ fn round(
             "",
         )?;
         if code != 200 {
-            return Ok(format!("REFUSED block {}: the block before it is not there", body.sequence));
+            return Ok(format!(
+                "REFUSED block {}: the block before it is not there",
+                body.sequence
+            ));
         }
         SignedPoolBlockV1::decode(
             &decode_hex(stored["block_hex"].as_str().unwrap_or_default()).unwrap_or_default(),
@@ -403,7 +508,10 @@ fn round(
         .map_err(|_| "the block before it is not valid")?
     };
     if body.previous_block_hash != previous {
-        return Ok(format!("REFUSED block {}: it does not follow the block before it", body.sequence));
+        return Ok(format!(
+            "REFUSED block {}: it does not follow the block before it",
+            body.sequence
+        ));
     }
     // The order events it pins: they must be the service's record, and each
     // new one dated no earlier than it could be.
@@ -440,7 +548,10 @@ fn round(
     let pinned = &events[..pinned_len];
     let since = state["pinned"][&pool].as_u64();
     if let Some(since) = since {
-        for event in pinned.iter().filter(|event| event.record.event_sequence > since) {
+        for event in pinned
+            .iter()
+            .filter(|event| event.record.event_sequence > since)
+        {
             let dated = event.record.appended_at;
             if dated.saturating_add(MAX_EVENT_AGE_SECONDS) < at || dated > at + 5 {
                 return Ok(format!(
@@ -466,7 +577,10 @@ fn round(
             .iter()
             .any(|event| event.record.action.kind == PoolOrderActionKind::Appeal)
         {
-            appeals.lock().map_err(|_| "the appeals are unusable")?.remove(&order);
+            appeals
+                .lock()
+                .map_err(|_| "the appeals are unusable")?
+                .remove(&order);
             continue;
         }
         // An appeal the service refused counts only if it came in time.
@@ -474,7 +588,8 @@ fn round(
             .iter()
             .find(|event| event.record.action.kind == PoolOrderActionKind::FiatPaid)
             .map(|event| event.record.appended_at);
-        let in_time = paid_at.is_some_and(|paid| appeal.first_seen < paid + PAID_APPEAL_WINDOW_SECONDS);
+        let in_time =
+            paid_at.is_some_and(|paid| appeal.first_seen < paid + PAID_APPEAL_WINDOW_SECONDS);
         if of_order
             .iter()
             .any(|event| event.record.action.kind == PoolOrderActionKind::Release)
@@ -496,9 +611,52 @@ fn round(
                     &hex(&order)[..12]
                 ));
             }
-            appeals.lock().map_err(|_| "the appeals are unusable")?.remove(&order);
+            appeals
+                .lock()
+                .map_err(|_| "the appeals are unusable")?
+                .remove(&order);
         }
     }
+    // The judging log it pins, and the votes judges sent here.
+    let mut vote_notes = Vec::new();
+    let mut new_draws = Vec::new();
+    if let Some(refusal) = blockvotes::check(
+        service,
+        &pool,
+        body.pool_id,
+        body.sequencer_key,
+        &proposal,
+        state,
+        votes,
+        at,
+        &mut new_draws,
+    )? {
+        return Ok(refusal);
+    }
+    // Each new draw of outside judges: from its list, and the list complete.
+    if let Some(refusal) = judgelist::check(
+        service,
+        &pool,
+        body.pool_id,
+        body.sequencer_key,
+        &new_draws,
+        payers,
+        body.sequence,
+        &mut vote_notes,
+    )? {
+        return Ok(refusal);
+    }
+    let notes = if vote_notes.is_empty() {
+        notes
+    } else {
+        format!("{notes}; {}", vote_notes.join("; "))
+    };
+    let judging_count = proposal["judging_count"].as_u64().unwrap_or(0);
+    let judging_hash: [u8; 32] = proposal["judging_hash"]
+        .as_str()
+        .and_then(decode_hex)
+        .and_then(|bytes| bytes.try_into().ok())
+        .unwrap_or([0; 32]);
     // One block per sequence, unless the last one was never completed.
     let last = &state["signed"][&pool];
     if last["sequence"].as_u64() == Some(body.sequence) {
@@ -518,7 +676,11 @@ fn round(
         }
     }
     // It must answer every order this key holder saw waiting too long.
-    let listed: Vec<String> = body.entries.iter().map(|entry| hex(&entry.order_id)).collect();
+    let listed: Vec<String> = body
+        .entries
+        .iter()
+        .map(|entry| hex(&entry.order_id))
+        .collect();
     if let Some((id, waited)) = left_out(&listed, &known, body.committed_at, at) {
         return Ok(format!(
             "REFUSED block {}: it leaves out order {}, waiting {waited} s{notes}",
@@ -536,6 +698,8 @@ fn round(
             signed_at: at,
             event_count,
             event_hash,
+            judging_count,
+            judging_hash,
         },
         secret,
     )
@@ -556,19 +720,31 @@ fn round(
     }
     state["signed"][&pool] = json!({"sequence": body.sequence, "hash": hash_hex, "at": at});
     state["pinned"][&pool] = json!(event_count);
+    state["judging"][&pool] = json!({"count": judging_count, "hash": hex(&judging_hash)});
     Ok(format!(
         "SIGNED block {} of pool {}: {} order(s){}{notes}",
         body.sequence,
         &pool[..12],
         body.entries.len(),
-        if code == 201 { "; enough key holders signed, the block is stored" } else { "" }
+        if code == 201 {
+            "; enough key holders signed, the block is stored"
+        } else {
+            ""
+        }
     ))
 }
 
 pub fn sign_blocks_command(arguments: &[String]) -> Result<(), String> {
     refuse_unknown(
         arguments,
-        &["--pool-file", "--daemon", "--state", "--listen", "--every", "--once"],
+        &[
+            "--pool-file",
+            "--daemon",
+            "--state",
+            "--listen",
+            "--every",
+            "--once",
+        ],
     )?;
     let pool_file = flag(arguments, "--pool-file")?.ok_or("--pool-file is required")?;
     let entry: Value = serde_json::from_str(
@@ -606,9 +782,21 @@ pub fn sign_blocks_command(arguments: &[String]) -> Result<(), String> {
     }
     let inbox: Inbox = Arc::new(Mutex::new(HashMap::new()));
     let appeals: Appeals = Arc::new(Mutex::new(HashMap::new()));
+    let votes: Votes = Arc::new(Mutex::new(HashMap::new()));
+    let payers: Payers = Arc::new(Mutex::new(HashMap::new()));
     if let Some(address) = flag(arguments, "--listen")? {
-        listen(address, chain, inbox.clone(), appeals.clone())?;
-        println!("{} listening on {address} for orders no block has answered", now());
+        listen(
+            address,
+            chain,
+            inbox.clone(),
+            appeals.clone(),
+            votes.clone(),
+            payers.clone(),
+        )?;
+        println!(
+            "{} listening on {address} for orders no block has answered",
+            now()
+        );
     }
     let mut state: Value = std::fs::read_to_string(&state_path)
         .ok()
@@ -623,9 +811,11 @@ pub fn sign_blocks_command(arguments: &[String]) -> Result<(), String> {
             committee_key,
             &inbox,
             &appeals,
+            &votes,
+            &payers,
             &mut state,
         )
-            .unwrap_or_else(|reason| format!("ERROR {reason}"));
+        .unwrap_or_else(|reason| format!("ERROR {reason}"));
         println!("{} {line}", now());
         std::fs::write(&state_path, state.to_string())
             .map_err(|error| format!("cannot write {state_path}: {error}"))?;

@@ -141,27 +141,13 @@ The short, current list of what is done and what is left is [`STATUS.md`](../STA
 
 **Gate:** Preserve the boundary when integrating: only Block 6 final dispute outcomes may end an appealed order’s obligation; Block 4 must never time-release it.
 
-### Block 5 — Dispute policy and ballot records
+### Block 5 — Judging
 
-**Implemented policy engine:** Exact-sats award arithmetic; six-confirmation entropy-anchor check; deterministic panel selection; frozen-panel commitment; standard panels 5 providers + 2 wallets, small claims 4 + 1, appeal panels 8 + 3; provider-only panels before wallet activation; full eligible bench; wallet weight derived from seats and split equally; provider weight based on square-root collateral with a 20% per ownership-group cap; 67% outcome threshold; default concurrence and dissent/fallback rules; and commit/reveal ballots bound to case, order, pool and frozen panel context. Governance weights remain separate from dispute weights. Rust-generated fixtures now check ballot bytes, selection, and panel digest. These still need independent TypeScript reproduction in Block 8.
+**Built:** see [`ABSL_BLOCK5_DISPUTE_ENGINE.md`](ABSL_BLOCK5_DISPUTE_ENGINE.md). Key holders judge at stage 1; three, then five registered payers drawn by lot at stages 2 and 3, one chance per business. Full refund or no refund.
 
-**Current boundary:** Block 5's reusable calculation, selection, and record components are implemented. They do not establish that the registry's identities, eligibility, beneficial ownership, collateral or evidence are truthful, and a pure function cannot enforce its result against a bypassing service. The signed registry/case workflow remains Block 6.
+### Block 6 — An honest case record
 
-**Working Block 6 policy resolution:** 70% of original seated jurors must reveal; defaults additionally need 67% of revealed weight and yes votes from more than half of original seats. Provider-only defaults use 75% weight and a 24-hour review window. Routing, one redraw/arbitrator fallback, and a 14-day-compatible timeline are drafted in Rulebook §9.6. The engine enforces the quorum and tally arithmetic, but the service does not yet schedule panels, alternates, arbitration, or finality. These remain non-production working rules until the Rulebook version is ratified and the independent-arbitrator and Script paths are operational.
-
-**Gate:** Block 6 must persist the authoritative roster/panel/case, enforce eligibility, deadlines and one-appeal rules, verify ballot records, and prevent a result from changing exposure until finality requirements are met. Block 8 must reproduce the vectors independently before calling these formats interoperable.
-
-### Block 6 — Dispute case service and final outcomes
-
-**Current status:** Partially implemented. The draft signed envelope distinguishes provisional, final, and appeal-final outcomes; `SqliteCaseJournal` persists and replays the signed chain and enforces procedural transitions. The new `CaseService` facade adds role-to-event restrictions and requires a trusted `CaseTrust` implementation to authenticate the actor and validate event-specific facts before signing an append receipt. No production `CaseTrust` implementation is connected yet. Order/evidence validation, decision-proof integration, route/alternate/arbitrator scheduling, encrypted private evidence handling, authoritative appeal clocks, and the final Decision Record service remain missing. See [`ABSL_BLOCK6_CASE_SERVICE.md`](ABSL_BLOCK6_CASE_SERVICE.md) for remaining gates.
-
-**Build:** Case creation and order linkage; private evidence submission/access log; provider response and cure windows; frozen roster and panel draw; ballot commit/reveal scheduling; redraw and missing-wallet handling; appeal filing/finality; signed final decision record; idempotent replay and audit history. The case service must enforce the Block 5 rules, not reinterpret them.
-
-**Outcome handling:** Dismissal or cure can close a dispute only under the rulebook’s defined acknowledgement/finality rules. A provider-default finding creates an exact-sats payout obligation tied to the original order/refund destination and verified decision. It does not itself spend Bitcoin. Keep the order encumbered until a valid payout is confirmed on-chain; broadcast, committee approval, or an API response is not confirmation. Preserve sats-in/sats-out; no fiat repricing or punitive surcharge.
-
-**Still requiring implementation or ratification:** evidence sufficiency and privacy; case/jury anti-Sybil and affiliation checks; the independent arbitrator registry and challenge process; exit-freeze timing against compiled Script; durable case service; how multiple simultaneous claims are handled; and exact terminal records consumed by Blocks 3, 4 and 7. No-quorum is never itself a case outcome.
-
-**Gate:** A deterministic, persisted case can be replayed from signed records and cannot release capacity or authorize a payout before finality and the required transaction checks.
+**Built:** see [`ABSL_BLOCK6_CASE_SERVICE.md`](ABSL_BLOCK6_CASE_SERVICE.md). A hash-chained judging log pinned by the key holders in each block; key holders refuse blocks that drop a vote or leave a payer off a judge list without a reason; the record checker can confirm draws and refunds on the checker's own Bitcoin node.
 
 ### Block 7 — Bitcoin collateral, Script and transaction execution
 
@@ -219,5 +205,5 @@ Work can proceed in parallel only where contracts are stable: conformance vector
 - Public ledger visibility does not stop a dishonest sequencer or prove the collateral is unspent.
 - A wallet-signed receipt or preimage is not by itself independent proof of Lightning settlement when the provider generated the invoice secret.
 - A provider’s `FIAT_PAID` event does not independently prove fiat delivery.
-- The Block 5 policy engine is not a dispute service, a final Bitcoin decision, or permission to spend collateral.
+- A judging decision is not a Bitcoin spend: a refund is still the one the provider signed in advance, completed by the key holders.
 - No current implementation should be described as audited, production-ready, or safe for real funds.

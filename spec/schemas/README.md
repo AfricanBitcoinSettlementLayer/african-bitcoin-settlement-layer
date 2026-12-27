@@ -27,9 +27,7 @@
 - [`exposure-checkpoint-fork-v1.md`](exposure-checkpoint-fork-v1.md): provider log entries, optional checkpoints, fork evidence, and deterministic reconciliation summary.
 - [`note-refunds-v1.md`](note-refunds-v1.md): pools held as twenty notes; each order's refund signed in advance by the provider at three fee levels.
 - [`evidence-v1.md`](evidence-v1.md): a side's signed evidence record and its statement sealed to the drawn judges; the two clocks.
-- [`dispute-vote-v1.md`](dispute-vote-v1.md): draft BIP340-signed dispute ballot commit/reveal records.
-- [`dispute-case-event-v1.md`](dispute-case-event-v1.md): initial signed, append-only case-event envelope for Block 6.
-- [`../vectors/dispute-v1/`](../vectors/dispute-v1/): self-generated Block 5 signed-ballot, entropy, panel-selection, and frozen-panel-commitment vectors.
+- [`judging-log-v1.md`](judging-log-v1.md): a pool's judging log (draws, deadlines, filed statement records, votes, decisions), chained and pinned by the key holders.
 
 Schema proposals and normative schemas live here. Each must state version, canonical bytes, validation rules, signature domain, privacy class, and error behavior. An implementation proposal may be built for review, but it is not normative and must not be used for real funds until ratified and independently cross-implemented.
 

@@ -630,7 +630,10 @@ fn watch_for_reorg(
         return false;
     };
     let now = unix_time();
-    let shortened = seen.keys().next_back().is_some_and(|highest| *highest > tip);
+    let shortened = seen
+        .keys()
+        .next_back()
+        .is_some_and(|highest| *highest > tip);
     let replaced = seen
         .iter()
         .filter(|(height, _)| **height <= tip)
@@ -1199,8 +1202,7 @@ fn advance_top_ups(
                     let observed = store
                         .payout_feerate_sat_per_vb(request.chain_genesis_hash)
                         .unwrap_or(1);
-                    let feerate =
-                        replacement_feerate(renewal.miner_fee_sats, &signed, observed);
+                    let feerate = replacement_feerate(renewal.miner_fee_sats, &signed, observed);
                     if let Ok(Some(bumped)) = store.bump_note_renewal(pool_id, feerate, now) {
                         eprintln!(
                             "BUMPED: the renewal of pool {} was in no block; it is replaced at {feerate} sat/vB, {} sats, and waits for signatures again",
@@ -1301,8 +1303,7 @@ fn advance_top_ups(
                     let observed = store
                         .payout_feerate_sat_per_vb(request.chain_genesis_hash)
                         .unwrap_or(1);
-                    let feerate =
-                        replacement_feerate(release.miner_fee_sats, &signed, observed);
+                    let feerate = replacement_feerate(release.miner_fee_sats, &signed, observed);
                     if let Ok(Some(_)) = store.bump_exit_release(pool_id, feerate, now) {
                         eprintln!(
                             "BUMPED: the release of pool {} was in no block; it is replaced at {feerate} sat/vB and waits for signatures again",
@@ -1806,6 +1807,10 @@ pub fn router(state: AppState) -> Router {
             get(order_judging_candidates),
         )
         .route(
+            "/v1/pools/{pool_id}/orders/{order_id}/judging/candidates/{payer_key}",
+            get(judge_list_answer),
+        )
+        .route(
             "/v1/pools/{pool_id}/orders/{order_id}/judging/votes",
             post(submit_judge_vote),
         )
@@ -1858,6 +1863,7 @@ pub fn router(state: AppState) -> Router {
             get(cosign::block_signatures),
         )
         .route("/v1/pools/{pool_id}/proposal", get(cosign::pool_proposal))
+        .route("/v1/pools/{pool_id}/judging/log", get(cosign::judging_log))
         .route(
             "/v1/pools/{pool_id}/proposal/signatures",
             post(cosign::add_proposal_signature),
@@ -3404,6 +3410,39 @@ async fn order_judging_candidates(
         "seen_at_height": seen_at_height,
         "rounds": rounds,
     })))
+}
+
+/// Why a payer is, or is not, on the order's first judge list, with the
+/// registration that shows it. A key holder asks before it signs a block
+/// that pins a draw from a list without a payer it knows.
+async fn judge_list_answer(
+    State(state): State<AppState>,
+    Path((pool_hex, order_hex, payer_hex)): Path<(String, String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    use absl_adapters::sequencer::JudgeListAnswer;
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|_| bad_request())?;
+    let order_id = decode_fixed::<32>(&order_hex).map_err(|_| bad_request())?;
+    let payer_key = decode_fixed::<32>(&payer_hex).map_err(|_| bad_request())?;
+    let answer = state
+        .store
+        .judge_list_answer(pool_id, order_id, payer_key, unix_time())
+        .map_err(map_store_error)?;
+    let (name, registration) = match &answer {
+        JudgeListAnswer::Listed => ("listed", None),
+        JudgeListAnswer::SameBusinessListed(other) => ("same_business_listed", Some(other)),
+        JudgeListAnswer::Conflict(other) => ("conflict", Some(other)),
+        JudgeListAnswer::Suspended => ("suspended", None),
+        JudgeListAnswer::NotValid => ("not_valid", None),
+        JudgeListAnswer::NotRegistered => ("not_registered", None),
+        JudgeListAnswer::Unexplained => ("unexplained", None),
+    };
+    let registration_hex = registration
+        .map(|registration| registration.encode().map(|bytes| encode_hex(&bytes)))
+        .transpose()
+        .map_err(|_| bad_request())?;
+    Ok(Json(
+        json!({"answer": name, "registration_hex": registration_hex}),
+    ))
 }
 
 async fn order_judging(

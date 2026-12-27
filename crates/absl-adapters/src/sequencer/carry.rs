@@ -50,6 +50,7 @@ const POOL_TABLES: &[&str] = &[
     "sequencer_judging_pending",
     "sequencer_judge_votes",
     "sequencer_judge_decisions",
+    "sequencer_judging_log",
     "sequencer_key_holder_holds",
     "sequencer_evidence",
     "sequencer_order_rails",
@@ -240,7 +241,9 @@ impl CarrySnapshot {
                 .and_then(Json::as_str)
                 .and_then(unhex)
                 .ok_or(SequencerStoreError::InvalidCarry)?;
-            bytes.try_into().map_err(|_| SequencerStoreError::InvalidCarry)
+            bytes
+                .try_into()
+                .map_err(|_| SequencerStoreError::InvalidCarry)
         };
         let tables = value
             .get("tables")
@@ -276,14 +279,20 @@ impl SqliteSequencerStore {
         let head_hash = SignedLedgerHeadV1::decode(&latest)?.head_hash()?;
         let chain = chain_of(&connection, head)?;
         let placeholders = vec!["?"; chain.len()].join(",");
-        let pools: Vec<Value> = chain.iter().map(|pool| Value::Blob(pool.to_vec())).collect();
+        let pools: Vec<Value> = chain
+            .iter()
+            .map(|pool| Value::Blob(pool.to_vec()))
+            .collect();
         let mut tables = Map::new();
         for table in POOL_TABLES {
             let mut filter = format!("pool_id IN ({placeholders})");
             if let Some(extra) = kept_columns(table) {
                 filter = format!("{filter} AND {extra}");
             }
-            tables.insert((*table).to_owned(), dump(&connection, table, &filter, &pools)?);
+            tables.insert(
+                (*table).to_owned(),
+                dump(&connection, table, &filter, &pools)?,
+            );
         }
         // Only that the payer accepted the provider's offer, and when: not
         // the offer, the invoice or the Terms.
@@ -437,7 +446,9 @@ impl SqliteSequencerStore {
         if takeover.approved.new_sequencer_key != self.sequencer_key {
             return Err(SequencerStoreError::InvalidCarry);
         }
-        let new_pool_id = takeover.new_pool_id.ok_or(SequencerStoreError::InvalidCarry)?;
+        let new_pool_id = takeover
+            .new_pool_id
+            .ok_or(SequencerStoreError::InvalidCarry)?;
         let snapshot = self
             .carry_snapshot_held(old_pool_id)?
             .ok_or(SequencerStoreError::InvalidCarry)?;
@@ -610,7 +621,9 @@ impl SqliteSequencerStore {
         }
         let mut carried = BTreeSet::new();
         for pool in &chain {
-            for summary in pool_order_summaries(&transaction, *pool, &takeover.approved.old_sequencer_key)? {
+            for summary in
+                pool_order_summaries(&transaction, *pool, &takeover.approved.old_sequencer_key)?
+            {
                 if matches!(
                     summary.phase,
                     OrderPhase::Open | OrderPhase::Paid | OrderPhase::Appealed

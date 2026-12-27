@@ -106,6 +106,9 @@ pub struct BlockProposal {
     /// with it.
     pub event_count: u64,
     pub event_hash: [u8; 32],
+    /// The pool's judging log up to the block, pinned with it.
+    pub judging_count: u64,
+    pub judging_hash: [u8; 32],
     pub signatures: Vec<SignedBlockSignatureV1>,
     pub needed: usize,
 }
@@ -163,7 +166,10 @@ impl SqliteSequencerStore {
         // A block is made for waiting orders, and also, empty, when order
         // events happened since the last block, so the key holders pin them.
         let (event_count, event_hash) = event_position(&transaction, pool_id)?;
-        let events_moved = event_count > pinned_events(&transaction, pool_id)?;
+        let (judging_count, judging_hash) =
+            super::judging_log::judging_position(&transaction, pool_id)?;
+        let events_moved = event_count > pinned_events(&transaction, pool_id)?
+            || judging_count > super::judging_log::pinned_judging(&transaction, pool_id)?;
         let Some(built) =
             self.build_block(&transaction, pool_id, window_start, now, events_moved)?
         else {
@@ -172,7 +178,7 @@ impl SqliteSequencerStore {
         };
         let signed = SignedPoolBlockV1::sign(built.block.clone(), key)?;
         transaction.execute(
-            "INSERT INTO sequencer_block_proposals(pool_id, sequence, block_hash, encoded_block, answered, notes, proposed_at, event_count, event_hash) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO sequencer_block_proposals(pool_id, sequence, block_hash, encoded_block, answered, notes, proposed_at, event_count, event_hash, judging_count, judging_hash) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 pool_id.as_slice(),
                 to_i64(signed.block.sequence)?,
@@ -182,7 +188,9 @@ impl SqliteSequencerStore {
                 notes_json(&built.notes).to_string(),
                 to_i64(now)?,
                 to_i64(event_count)?,
-                event_hash.as_slice()
+                event_hash.as_slice(),
+                to_i64(judging_count)?,
+                judging_hash.as_slice()
             ],
         )?;
         transaction.commit()?;
@@ -191,13 +199,18 @@ impl SqliteSequencerStore {
             proposed_at: now,
             event_count,
             event_hash,
+            judging_count,
+            judging_hash,
             signatures: Vec::new(),
             needed,
         }))
     }
 
     /// The proposal waiting for `pool_id`'s key holders, if any.
-    pub fn block_proposal(&self, pool_id: PoolId) -> Result<Option<BlockProposal>, SequencerStoreError> {
+    pub fn block_proposal(
+        &self,
+        pool_id: PoolId,
+    ) -> Result<Option<BlockProposal>, SequencerStoreError> {
         let connection = self
             .connection
             .lock()
@@ -236,6 +249,8 @@ impl SqliteSequencerStore {
             || proposal.block.block.chain_genesis_hash != record.chain_genesis_hash
             || proposal.event_count != record.event_count
             || proposal.event_hash != record.event_hash
+            || proposal.judging_count != record.judging_count
+            || proposal.judging_hash != record.judging_hash
         {
             return Err(SequencerStoreError::InvalidBlockSignature);
         }
@@ -279,9 +294,8 @@ impl SqliteSequencerStore {
         )?;
         let block = &proposal.block.block;
         let mut notes_for = Vec::new();
-        let stale = positive(next)? != block.sequence
-            || head != block.previous_block_hash.to_vec()
-            || {
+        let stale =
+            positive(next)? != block.sequence || head != block.previous_block_hash.to_vec() || {
                 // Each planned note must still be free.
                 let free = match notes::pool_notes(&transaction, record.pool_id)? {
                     Some(pool) => notes::free_notes(&transaction, &pool, &self.sequencer_key)?,
@@ -332,6 +346,10 @@ impl SqliteSequencerStore {
                 to_i64(proposal.event_count)?,
                 to_i64(record.block_sequence)?
             ],
+        )?;
+        transaction.execute(
+            "INSERT INTO sequencer_pinned_judging(pool_id, judging_count) VALUES(?1, ?2) ON CONFLICT(pool_id) DO UPDATE SET judging_count=excluded.judging_count",
+            params![record.pool_id.as_slice(), to_i64(proposal.judging_count)?],
         )?;
         transaction.execute(
             "DELETE FROM sequencer_block_signatures WHERE pool_id=?1 AND sequence=?2 AND block_hash<>?3",
@@ -445,9 +463,10 @@ fn signatures_for(
         "SELECT encoded FROM sequencer_block_signatures WHERE pool_id=?1 AND sequence=?2 AND block_hash=?3 ORDER BY committee_key",
     )?;
     let rows = statement
-        .query_map(params![pool_id.as_slice(), to_i64(sequence)?, hash], |row| {
-            row.get::<_, Vec<u8>>(0)
-        })?
+        .query_map(
+            params![pool_id.as_slice(), to_i64(sequence)?, hash],
+            |row| row.get::<_, Vec<u8>>(0),
+        )?
         .collect::<Result<Vec<_>, _>>()?;
     rows.iter()
         .map(|bytes| {
@@ -464,14 +483,25 @@ fn read_proposal(
     pool_id: PoolId,
     needed: usize,
 ) -> Result<Option<BlockProposal>, SequencerStoreError> {
-    let row: Option<(Vec<u8>, i64, i64, Vec<u8>)> = connection
+    #[allow(clippy::type_complexity)]
+    let row: Option<(Vec<u8>, i64, i64, Vec<u8>, i64, Vec<u8>)> = connection
         .query_row(
-            "SELECT encoded_block, proposed_at, event_count, event_hash FROM sequencer_block_proposals WHERE pool_id=?1",
+            "SELECT encoded_block, proposed_at, event_count, event_hash, judging_count, judging_hash FROM sequencer_block_proposals WHERE pool_id=?1",
             params![pool_id.as_slice()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((bytes, proposed_at, event_count, event_hash)) = row else {
+    let Some((bytes, proposed_at, event_count, event_hash, judging_count, judging_hash)) = row
+    else {
         return Ok(None);
     };
     let block = SignedPoolBlockV1::decode(&bytes)?;
@@ -482,6 +512,9 @@ fn read_proposal(
         proposed_at: positive(proposed_at)?,
         event_count: u64::try_from(event_count).map_err(|_| SequencerStoreError::IntegerRange)?,
         event_hash: fixed::<32>(&event_hash, "event hash")?,
+        judging_count: u64::try_from(judging_count)
+            .map_err(|_| SequencerStoreError::IntegerRange)?,
+        judging_hash: fixed::<32>(&judging_hash, "judging hash")?,
         signatures,
         needed,
     }))

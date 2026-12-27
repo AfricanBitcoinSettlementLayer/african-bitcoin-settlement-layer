@@ -1,45 +1,37 @@
-# ABSL Block 6 — Dispute case service
+# ABSL Block 6: an honest case record
 
-**Status:** The signed journal and a fail-closed authorization facade are implemented; Block 6 is still incomplete. `absl-adapters::case_store::SqliteCaseJournal` provides a durable signed append chain with replay verification, one-case-per-order, idempotent retries, sequence/fork rejection, and event-state transition checks. `absl-adapters::case_service::CaseService` requires a trusted `CaseTrust` implementation to authenticate a role and validate event-specific semantics before it signs and appends an event. The facade has role-to-event restrictions and rejects a non-advancing service timestamp. It does not itself supply trusted order, identity, roster, clock, evidence, or ballot sources. Block 5's engine implements the working 70%-of-seats quorum, exact default seat/weight tests, wallet concurrence/dissent review flags, provider-only 75% default check, and 24-hour review metadata. Production `CaseTrust`, encrypted evidence storage/access logs, ballot scheduling and case finality service, signed final Decision Records, and Block 4/7 integration remain unimplemented. This is not ready for real cases or funds.
+**Status:** built; stand-in nodes and tests pass. The Signet run is the next step. A prototype: not audited, not for real funds.
 
-## Block 6 goal
+Block 5 ([`ABSL_BLOCK5_DISPUTE_ENGINE.md`](ABSL_BLOCK5_DISPUTE_ENGINE.md)) decides a case. Block 6 makes sure the one service that runs it cannot quietly bend the record: drop a vote, move a deadline, redraw the judges, draw from a different list, or leave a payer off the list.
 
-Turn Block 5's calculations and ballots into a persisted case workflow. The service must accept only an eligible claim tied to a real accepted order, keep evidence private, enforce the Rulebook clocks and case transitions, and publish a final decision only after verifying the required ballots and appeal status.
+## The judging log
 
-The service does not decide fiat truth by itself and does not spend Bitcoin. It must preserve the order's disputed exposure until the Rulebook's final dismissal/cure rule or a confirmed default payout permits closure. Bitcoin payout construction, signing, broadcast, and confirmation monitoring remain Block 7.
+Every draw, deadline change, filed statement record, vote and decision is one entry in a log per pool, chained by hash (`ABSL-JLOG/1`, [`judging-log-v1.md`](../spec/schemas/judging-log-v1.md)). The pool's key holders pin the log's length and hash in every block they sign, the same way they pin the order events. Once a block is signed, a changed or missing entry no longer matches what the key holders signed. Statements themselves never go in the log: only the signed record with the statement's hash.
 
-## Implemented slices
+## What each key holder checks before it signs a block
 
-`crates/absl-protocol/src/dispute_case.rs` defines a fixed 385-byte event envelope. The actor signs the action and private-payload commitment; the case service signs the append sequence, append time, and previous-event hash. The record supports a per-case hash chain. The raw record exposes case/order identifiers and actor public keys, so it must remain inside the access-controlled case service. It must never be published to public relays or the public capacity ledger.
+- The log is the service's, and starts with what this key holder pinned before.
+- Each new entry is dated as it saw it, within 150 seconds.
+- Each vote is by a judge its round drew. Each decision is the votes logged for its round.
+- Each draw of outside judges is the draw its published list and block hash give.
 
-Event kinds distinguish each provisional, first-instance final, and appeal-final outcome. The journal rejects the two legacy generic outcome kinds because a `PROVISIONAL_DECISION` or `FINAL_DECISION` tag alone cannot reconstruct whether the case was defaulted, dismissed, cured, or found frivolous. It also records the quiet-period, committee-signing, broadcast, and confirmation stages separately. The envelope commits to private payloads but does not define their encoding or prove the facts they contain. The actor signature proves authorization of bytes under a key; it does not prove actor role or truthful evidence.
+## When the service ignores someone
 
-## Implemented slice
+- **A judge whose vote is not recorded** sends it to a key holder (`POST /v1/votes`). The key holder hands it to the service and keeps it. If the round then ends without it, though it came in time, or the service said it recorded it and two minutes later it is still not in the log, the key holder signs no more blocks for the pool.
+- **A payer left off a judge list** sends its registration to a key holder (`POST /v1/payers`). Before the key holder signs a block with a draw from that list, it asks the service why the payer is not on it. The service must show a registration that explains it: another key of the same business is listed, or the business is a party to the case or tied to the provider or a key holder. Otherwise the key holder signs no more blocks for the pool. A suspension is the service's word, and is noted.
 
-The SQLite journal now reconstructs and validates procedural state from the signed event chain. It rejects out-of-order outcome events and requires the distinct quiet-period, signing, broadcast, and confirmation steps before a default payout reaches a confirmed terminal state. Idempotent retries return the original append receipt. This is defense in depth: it does not verify the ballot evidence behind an outcome, authenticate the actor's role, or validate the order binding.
+The pool's blocks stop, so new orders stop, until the service fixes it. Refunds signed in advance and exits do not depend on blocks.
 
-## Required next implementation slices
+## The record checker
 
-1. **Trusted order binding and intake:** verify the accepted order package, payer receipt/identity, payment evidence, refund commitment, appeal event, deadline inputs, and the order's current exposure. Reject duplicate cases and cases not linked to the exact accepted order.
-2. **Durable event journal — implemented prototype:** atomically append signed events and validate transitions against a replay-derived state. Restart verifies signatures, sequence, hash link, state transition, and idempotent retry behavior; corruption or missing predecessors fail closed. Tests cover restart/replay, duplicate order, gaps/forks, out-of-order outcomes, and payout confirmation sequencing. This remains a private SQLite adapter, not a replicated service.
-3. **Role and decision-proof enforcement:** the new `CaseService` facade enforces role-to-event restrictions and calls `CaseTrust` before append. Still required: a production trust-source implementation for claimant/provider/coordinator/juror/observer roles and decision-proof checks. The journal remains directly available to internal Rust callers, so API wiring must expose only the facade and must never append final outcomes through the journal directly.
-4. **Private evidence handling:** define and implement encrypted payload storage, recipient access, access logs, retention/deletion, and a privacy-safe commitment. The current journal stores commitments only; it does not store evidence. Never place Lightning preimages, payment hashes, refund scripts, personal data, or fiat evidence in public records.
-5. **Clock and notification workflow:** use the single appeal rule recorded by the sequencer (30 minutes after `FIAT_PAID`, or the silent-provider path; the older latest-of-three filing clock is retired), provider notice/response timetable, cure windows, one-appeal limit, witnessed time ladder, and capped suspension. Sender timestamps are not authoritative. Failed notification or unverifiable time must fail closed or apply only the explicit Rulebook extension.
-6. **Decision verification:** the Block 5 engine provides ballot-signature, context, panel-membership, weight-recomputation, quorum, and outcome arithmetic helpers. Block 6 still needs to bind those helpers to a persisted frozen roster and panel commitment; close ballot phases on authoritative time; enforce redraw/arbitration routing; calculate liability from verified order evidence and confirmed refunds; and issue finality records. Record the 24-hour provider-only review window and prevent payout until it closes or a timely request is resolved.
-7. **Block 4/7 integration:** a timely appeal keeps the order encumbered. Final dismissal/cure may close only the adjudicated share under the order ledger. A default creates an exact-sats payout obligation; only a confirmed Bitcoin payout closes it.
+`abslctl check-pool` checks the log with no key and no trust in the service: it chains, the key holders' pins match it, every vote is by a drawn judge, and every decision is its round's votes and the decision the service shows. With a Bitcoin node of the checker's own (`--node-rpc 127.0.0.1:<port> --node-cookie <file>`) it also checks that each draw value is a real block mined after its appeal was seen, and that each refund the record calls paid has six confirmations and pays the order's amount.
 
-## Policy gates that must not be guessed
+## What is left out
 
-- Ordinary jury quorum and the initial routing tree now have a working resolution in Rulebook §9.6 and tested engine arithmetic. The case service must bind the exact Rulebook version; the route scheduler, alternates, arbitration registry, timing workflow, and governance adoption record are not yet implemented. This draft does not authorize real-fund use.
-- Evidence sufficiency, privacy encryption/retention, case-service signing authority and recovery, anti-Sybil/affiliation evidence, notification failure handling, and formal ratification of the working Rulebook policy need resolution before production use. Failed appeal-panel quorum routes to the independent-arbitrator process under the current working rule.
-- The protocol currently carries a generic payload commitment. The canonical commitment calculation, encrypted payload envelope, and authorization of evidence access are not frozen. The E-to-F freeze is conditional on the actual compiled Script and must confirm before the E unilateral exit delay matures; a finite timelock cannot promise indefinite protection.
+- A payer that does not look for itself on a list, or a judge that sends its vote only to the service, is protected only by the key holders' other checks and the checker.
+- The registrar's word on who is one business, and on a suspension, is not proven.
+- The checker does not yet confirm the collateral itself on Bitcoin.
 
-## Security boundary
+## Removed
 
-The case-service signature is an append receipt, not a substitute for a jury decision. The local SQLite journal persists events, but the service operator can censor or refuse to append records; a single service key can create an alternative history if it is compromised. Before production, expose signed receipts to parties, define key custody/recovery, and specify fork detection and recovery. Do not advertise the draft envelope as trustless or independently replicated.
-
-`SqliteCaseJournal` is a private single-host append store, not a replicated authority or a full case service. Its caller must authenticate roles, verify ballots and finality clocks, and validate the accepted-order binding before append. The DB stores signed event envelopes and commitments only; encrypted evidence payload storage and access logs are not included. State-transition validation is defense in depth and does not prove that a decision event is supported by valid ballots.
-
-## Completion gate
-
-Block 6 is complete only when a production `CaseTrust` is connected to verified eligible orders and the authoritative member/role registry; encrypted evidence and notice packages are durable, access-controlled, and replayable; deadlines and ballot phases use the authoritative clock; the frozen roster, signed ballots, tally, and finality can be independently reconstructed under the adopted Rulebook version; appeal finality is enforced once; and the order remains encumbered until the correct terminal condition. The current code adds the authorization seam, but does not pass this gate. Add adversarial crash/replay/role/privacy tests before moving the case workflow to a pilot.
+The earlier dispute engine (weighted panels of providers and wallets, commit and reveal ballots, partial outcomes, the E and F exit paths) and the case journal built for it were never connected to the service and did not match the rules agreed since. They are removed from the code and the specs.

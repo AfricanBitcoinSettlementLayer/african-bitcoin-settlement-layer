@@ -10,15 +10,14 @@
 use absl_protocol::block_signature::SignedBlockSignatureV1;
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
 };
 use serde_json::json;
 
 use super::{
-    ApiError, AppState, HexBody, bad_request, decode_fixed, decode_hex, encode_hex,
-    map_store_error,
+    ApiError, AppState, HexBody, bad_request, decode_fixed, decode_hex, encode_hex, map_store_error,
 };
 use absl_adapters::sequencer::SequencerStoreError;
 
@@ -53,6 +52,8 @@ pub(crate) async fn pool_proposal(
         "proposed_at": proposal.proposed_at,
         "event_count": proposal.event_count,
         "event_hash": encode_hex(&proposal.event_hash),
+        "judging_count": proposal.judging_count,
+        "judging_hash": encode_hex(&proposal.judging_hash),
         "signed_by": proposal
             .signatures
             .iter()
@@ -70,10 +71,9 @@ pub(crate) async fn add_proposal_signature(
     Json(body): Json<HexBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     let pool_id = decode_fixed::<32>(&pool_hex).map_err(|()| bad_request())?;
-    let signature = SignedBlockSignatureV1::decode(
-        &decode_hex(&body.record_hex).map_err(|()| bad_request())?,
-    )
-    .map_err(|_| bad_request())?;
+    let signature =
+        SignedBlockSignatureV1::decode(&decode_hex(&body.record_hex).map_err(|()| bad_request())?)
+            .map_err(|_| bad_request())?;
     if signature.record.pool_id != pool_id {
         return Err(bad_request());
     }
@@ -97,7 +97,10 @@ pub(crate) async fn waiting_orders(
     Path(pool_hex): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let pool_id = decode_fixed::<32>(&pool_hex).map_err(|()| bad_request())?;
-    let orders = state.store.waiting_orders(pool_id).map_err(map_store_error)?;
+    let orders = state
+        .store
+        .waiting_orders(pool_id)
+        .map_err(map_store_error)?;
     Ok(Json(json!({
         "orders": orders.iter().map(|order| json!({
             "queue_sequence": order.queue_sequence,
@@ -126,4 +129,38 @@ pub(crate) async fn block_signatures(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| bad_request())?;
     Ok(Json(json!({"signatures_hex": encoded})))
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct LogFrom {
+    from: Option<u64>,
+}
+
+/// The pool's judging log (`ABSL-JLOG/1`) from entry `from` (default 1), at
+/// most 1,000 entries, with its whole length, hash and how many entries the
+/// key holders have pinned.
+pub(crate) async fn judging_log(
+    State(state): State<AppState>,
+    Path(pool_hex): Path<String>,
+    Query(query): Query<LogFrom>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool_id = decode_fixed::<32>(&pool_hex).map_err(|()| bad_request())?;
+    let (count, hash, pinned) = state
+        .store
+        .judging_log_position(pool_id)
+        .map_err(map_store_error)?;
+    let entries = state
+        .store
+        .judging_log(pool_id, query.from.unwrap_or(1))
+        .map_err(map_store_error)?;
+    Ok(Json(json!({
+        "count": count,
+        "log_hash": encode_hex(&hash),
+        "pinned": pinned,
+        "entries": entries.iter().map(|entry| json!({
+            "sequence": entry.sequence,
+            "entry_hex": encode_hex(&entry.entry),
+            "log_hash": encode_hex(&entry.log_hash),
+        })).collect::<Vec<_>>(),
+    })))
 }

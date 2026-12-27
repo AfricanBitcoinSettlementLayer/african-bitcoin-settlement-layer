@@ -32,8 +32,10 @@ use absl_protocol::{
 };
 use abslctl::check::{Source, check_pool_against};
 
-mod fault;
 mod blocksign;
+mod blockvotes;
+mod fault;
+mod judgelist;
 mod keyholder;
 mod provider;
 use secp256k1::SecretKey;
@@ -60,6 +62,7 @@ abslctl: operator commands for a running absl-sequencerd
 
   abslctl check-pool --pool <pool id> --sequencer-key <public key>
                      [--kept-head <file>] [--daemon <host:port>]
+                     [--node-rpc 127.0.0.1:<port> --node-cookie <file>]
 
     Replays the pool's public record and checks it without trusting the
     service: every block, order event, vote and decision. Anyone can run it.
@@ -501,7 +504,14 @@ fn print_report(report: &abslctl::check::Report) {
 fn check_pool_command(arguments: &[String]) -> Result<(), String> {
     refuse_unknown(
         arguments,
-        &["--pool", "--sequencer-key", "--kept-head", "--daemon"],
+        &[
+            "--pool",
+            "--sequencer-key",
+            "--kept-head",
+            "--daemon",
+            "--node-rpc",
+            "--node-cookie",
+        ],
     )?;
     let pool_id = key_flag(arguments, "--pool")?;
     let sequencer_key = key_flag(arguments, "--sequencer-key")?;
@@ -510,15 +520,105 @@ fn check_pool_command(arguments: &[String]) -> Result<(), String> {
         None => Vec::new(),
     };
     let daemon = daemon_flag(arguments)?;
+    // A Bitcoin node of the checker's own, reached on this machine.
+    let node = match (
+        flag(arguments, "--node-rpc")?,
+        flag(arguments, "--node-cookie")?,
+    ) {
+        (Some(address), Some(cookie)) => Some(Node(
+            absl_adapters::bitcoin_core::BitcoinCoreClient::from_cookie_file(
+                address
+                    .parse()
+                    .map_err(|_| "--node-rpc must be a local address such as 127.0.0.1:38332")?,
+                "/",
+                cookie,
+            )
+            .map_err(
+                |_| "cannot read the node's cookie file, or --node-rpc is not on this machine",
+            )?,
+        )),
+        (None, None) => None,
+        _ => return Err("--node-rpc and --node-cookie go together".to_owned()),
+    };
 
     println!("Checking pool {}", hex(&pool_id));
     println!("  service        {daemon}");
     println!("  sequencer key  {}", hex(&sequencer_key));
-    let report = check_pool_against(&Service { daemon }, pool_id, sequencer_key, &kept)
-        .map_err(|finding| format!("CHECK FAILED: {finding}"))?;
+    if node.is_some() {
+        println!(
+            "  bitcoin node   {}",
+            flag(arguments, "--node-rpc")?.unwrap_or_default()
+        );
+    }
+    let report = abslctl::check::check_pool_on(
+        &Service { daemon },
+        pool_id,
+        sequencer_key,
+        &kept,
+        node.as_ref().map(|node| node as &dyn abslctl::check::Chain),
+    )
+    .map_err(|finding| format!("CHECK FAILED: {finding}"))?;
     print_report(&report);
     println!("CHECK PASSED: the record shown is sound.");
     Ok(())
+}
+
+/// The checker's own Bitcoin node.
+struct Node(absl_adapters::bitcoin_core::BitcoinCoreClient);
+
+impl Node {
+    fn answering(&self) -> Result<(), String> {
+        self.0
+            .read_call("getblockchaininfo", serde_json::json!([]))
+            .map(|_| ())
+            .map_err(|_| "your Bitcoin node did not answer".to_owned())
+    }
+}
+
+impl abslctl::check::Chain for Node {
+    fn block_height(&self, hash: &[u8; 32]) -> Result<Option<u32>, String> {
+        use miniscript::bitcoin::{BlockHash, hashes::Hash};
+        let shown = BlockHash::from_byte_array(*hash).to_string();
+        match self
+            .0
+            .read_call("getblockheader", serde_json::json!([shown, true]))
+        {
+            Ok(header) => {
+                // A block off the best chain has -1 confirmations.
+                if header["confirmations"].as_i64().unwrap_or(-1) < 1 {
+                    return Ok(None);
+                }
+                Ok(header["height"]
+                    .as_u64()
+                    .and_then(|height| u32::try_from(height).ok()))
+            }
+            // Bitcoin Core answers "not found" as an error too: it is only
+            // the node failing when it cannot answer a plain question.
+            Err(_) => self.answering().map(|()| None),
+        }
+    }
+
+    fn transaction(&self, txid: &str) -> Result<Option<(u64, Vec<u64>)>, String> {
+        match self
+            .0
+            .read_call("getrawtransaction", serde_json::json!([txid, true]))
+        {
+            Ok(transaction) => {
+                let confirmations = transaction["confirmations"].as_u64().unwrap_or(0);
+                let outputs = transaction["vout"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|output| output["value"].as_f64())
+                    .map(|btc| (btc * 100_000_000.0).round() as u64)
+                    .collect();
+                Ok(Some((confirmations, outputs)))
+            }
+            // Bitcoin Core answers "not found" as an error too: it is only
+            // the node failing when it cannot answer a plain question.
+            Err(_) => self.answering().map(|()| None),
+        }
+    }
 }
 
 fn witness_head_command(arguments: &[String]) -> Result<(), String> {

@@ -1,41 +1,37 @@
-# Block 6 — The dispute case service
+# Block 6 — An honest case record
 
-**Status: A signed case-event format, SQLite journal and fail-closed service facade exist. The trusted inputs, full workflow and final decision service are not complete.**
+**Status:** built; stand-in nodes and tests pass. The Signet run is the next step. A prototype: not audited, not for real funds.
 
-## What Block 6 is for
+Block 5 ([`ABSL_BLOCK5_DISPUTE_ENGINE.md`](05-dispute-rules.md)) decides a case. Block 6 makes sure the one service that runs it cannot quietly bend the record: drop a vote, move a deadline, redraw the judges, draw from a different list, or leave a payer off the list.
 
-Block 5 supplies calculations and voting rules. Block 6 turns those rules into a real, persistent process. It must create a case tied to the exact accepted order, authenticate the people and roles involved, protect private evidence, run the clocks and ballots, enforce appeal limits, and issue an auditable final result.
+## The judging log
 
-Without this block, calculation code can say what a result would mean, but there is no complete service ensuring that the correct people submitted the evidence and votes in the correct order.
+Every draw, deadline change, filed statement record, vote and decision is one entry in a log per pool, chained by hash (`ABSL-JLOG/1`, [`judging-log-v1.md`](../../spec/schemas/judging-log-v1.md)). The pool's key holders pin the log's length and hash in every block they sign, the same way they pin the order events. Once a block is signed, a changed or missing entry no longer matches what the key holders signed. Statements themselves never go in the log: only the signed record with the statement's hash.
 
-## What a case needs to preserve
+## What each key holder checks before it signs a block
 
-- The exact pool, order, payer/provider roles and original sats amount.
-- The claim filing time, stated remedy and relevant deadlines.
-- Private evidence references, the provider response, and any cure/refund record.
-- The frozen eligible panel and its commitment, ballot commits/reveals, tally, quorum and any review or appeal.
-- A final outcome whose history can be replayed and checked.
+- The log is the service's, and starts with what this key holder pinned before.
+- Each new entry is dated as it saw it, within 150 seconds.
+- Each vote is by a judge its round drew. Each decision is the votes logged for its round.
+- Each draw of outside judges is the draw its published list and block hash give.
 
-Case evidence can include personal, payment and fiat information. The public pool ledger should not receive raw evidence, Lightning preimages, payment hashes, refund openings or personal data. The current event envelope commits to a private payload; a commitment does not encrypt or store that payload.
+## When the service ignores someone
 
-## Event history
+- **A judge whose vote is not recorded** sends it to a key holder (`POST /v1/votes`). The key holder hands it to the service and keeps it. If the round then ends without it, though it came in time, or the service said it recorded it and two minutes later it is still not in the log, the key holder signs no more blocks for the pool.
+- **A payer left off a judge list** sends its registration to a key holder (`POST /v1/payers`). Before the key holder signs a block with a draw from that list, it asks the service why the payer is not on it. The service must show a registration that explains it: another key of the same business is listed, or the business is a party to the case or tied to the provider or a key holder. Otherwise the key holder signs no more blocks for the pool. A suspension is the service's word, and is noted.
 
-The current event envelope is 385 bytes. The actor signs the action and private-payload commitment; the case service signs the append sequence, append time and previous-event hash. The SQLite journal stores a per-case signed chain, checks order and transition rules on replay, rejects forks and invalid sequences, and returns the original receipt for an idempotent retry. It distinguishes provisional, final and appeal-final outcomes and tracks quiet-period, committee-signing, broadcast and confirmation stages separately.
+The pool's blocks stop, so new orders stop, until the service fixes it. Refunds signed in advance and exits do not depend on blocks.
 
-The `CaseService` facade restricts which roles may request which event and requires a `CaseTrust` implementation before it appends. This is a security seam, not a completed trust system: a production `CaseTrust` is not connected, and internal callers could still reach the journal directly unless the application boundary is locked down.
+## The record checker
 
-## Expected case progression
+`abslctl check-pool` checks the log with no key and no trust in the service: it chains, the key holders' pins match it, every vote is by a drawn judge, and every decision is its round's votes and the decision the service shows. With a Bitcoin node of the checker's own (`--node-rpc 127.0.0.1:<port> --node-cookie <file>`) it also checks that each draw value is a real block mined after its appeal was seen, and that each refund the record calls paid has six confirmations and pays the order's amount.
 
-The intended progression is: verify the order and filing deadline; accept and protect the private evidence; allow the provider response and any defined cure; freeze the eligible roster and draw the panel; collect signed vote commitments and reveals; calculate and record a provisional outcome; allow the prescribed dissent review or appeal; then issue a final outcome. A final dismissal or cure can release only the share the adopted rules allow. A final default creates an exact-sats obligation tied to the order and committed refund destination. The service records that obligation, while Block 7 builds, checks, signs and broadcasts the Bitcoin transaction. Only the required on-chain confirmation closes it.
+## What is left out
 
-## Example
+- A payer that does not look for itself on a list, or a judge that sends its vote only to the service, is protected only by the key holders' other checks and the checker.
+- The registrar's word on who is one business, and on a suspension, is not proven.
+- The checker does not yet confirm the collateral itself on Bitcoin.
 
-A payer appeals a 10,000-sat order. The service should verify that the payer controls the order, that the appeal arrived before the correct deadline, and that no second case already exists. It stores a privacy-protected evidence package, freezes the roster and panel commitment, schedules evidence and vote windows, verifies the signed ballots, and applies Block 5’s tally rules. A final provider-default finding creates an exact-sats payout obligation. It does not itself release the order or send Bitcoin. The order remains encumbered until Block 7 confirms the payout.
+## Removed
 
-## What remains open
-
-The project still needs production role and order authentication, a trusted membership/ownership registry, encrypted evidence storage and access logs, authoritative clocks and notices, panel/alternate/arbitrator scheduling, ballot-phase control, the complete appeal/finality service, and a signed final Decision Record that Block 7 can verify. Rulebook adoption and recovery when the case service or sequencer is unavailable also remain open.
-
-## Boundary
-
-The SQLite journal is local and single-host, not replicated consensus. A service signature is an append receipt, not proof that a jury reached the right result. No-quorum or a stalled case must not automatically default the provider or pay a claimant. Block 4 keeps the order reserved; Block 7 must validate and execute any eventual Bitcoin transaction.
+The earlier dispute engine (weighted panels of providers and wallets, commit and reveal ballots, partial outcomes, the E and F exit paths) and the case journal built for it were never connected to the service and did not match the rules agreed since. They are removed from the code and the specs.

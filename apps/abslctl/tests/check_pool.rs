@@ -572,3 +572,89 @@ fn a_countersignature_must_be_a_key_holders_own() {
             .contains("countersignature on the head is invalid")
     );
 }
+
+/// A node that knows one block at one height and one transaction.
+struct Node {
+    block: ([u8; 32], u32),
+    transaction: (String, u64, Vec<u64>),
+}
+
+impl abslctl::check::Chain for Node {
+    fn block_height(&self, hash: &[u8; 32]) -> Result<Option<u32>, String> {
+        Ok((*hash == self.block.0).then_some(self.block.1))
+    }
+
+    fn transaction(&self, txid: &str) -> Result<Option<(u64, Vec<u64>)>, String> {
+        Ok((txid == self.transaction.0).then(|| (self.transaction.1, self.transaction.2.clone())))
+    }
+}
+
+#[test]
+fn with_a_node_the_draw_block_and_the_refund_are_checked_on_bitcoin() {
+    let record = Recorded::load_from(STAGE_TWO);
+    let entropy = fixed(
+        record.responses[&record.judging_path()].1["draw_entropy"]
+            .as_str()
+            .unwrap(),
+    );
+    let refund_path = record.path(&format!("orders/{}/refund", record.order));
+    let txid = record.responses[&refund_path].1["txid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let check = |node: &Node| {
+        abslctl::check::check_pool_on(
+            &record,
+            record.pool_id,
+            record.sequencer_key(),
+            &[],
+            Some(node),
+        )
+    };
+    let good = Node {
+        block: (entropy, 499),
+        transaction: (txid.clone(), 6, vec![50_000, 1_000]),
+    };
+    let report = check(&good).unwrap();
+    assert!(
+        report
+            .checked
+            .iter()
+            .any(|line| line.contains("draw value(s) are blocks"))
+    );
+    assert!(
+        report
+            .checked
+            .iter()
+            .any(|line| line.contains("refund(s) confirmed"))
+    );
+    // A block from before the appeal was seen, or none at all.
+    let early = Node {
+        block: (entropy, 498),
+        ..good_clone(&good)
+    };
+    assert!(check(&early).unwrap_err().contains("not newer"));
+    let unknown = Node {
+        block: ([1; 32], 499),
+        ..good_clone(&good)
+    };
+    assert!(check(&unknown).unwrap_err().contains("not a block"));
+    // A refund not yet six deep, or paying another amount.
+    let shallow = Node {
+        transaction: (txid.clone(), 2, vec![50_000]),
+        ..good_clone(&good)
+    };
+    assert!(check(&shallow).unwrap_err().contains("2 confirmation"));
+    let other = Node {
+        transaction: (txid, 9, vec![49_000]),
+        ..good_clone(&good)
+    };
+    assert!(check(&other).unwrap_err().contains("no output"));
+}
+
+fn good_clone(node: &Node) -> Node {
+    Node {
+        block: node.block,
+        transaction: node.transaction.clone(),
+    }
+}

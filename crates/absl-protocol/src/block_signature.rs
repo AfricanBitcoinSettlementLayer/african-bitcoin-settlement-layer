@@ -11,7 +11,10 @@
 //! the fiat paid, when a payer appealed, and when collateral was freed are
 //! fixed by the key holders too, not by the sequencer alone. A key holder
 //! signs only if every new event's time is no earlier than it could be, and
-//! if no appeal it holds is missing or overridden by a release.
+//! if no appeal it holds is missing or overridden by a release. It pins the
+//! pool's judging log (`ABSL-JLOG/1`) the same way: draws, deadlines, filed
+//! statements, votes and decisions, and it signs only if no vote a judge
+//! sent it is missing.
 //!
 //! Each key holder checks the proposal before it signs: that it follows the
 //! last block it signed, and that it leaves out no order the key holder has
@@ -35,7 +38,7 @@ pub const MAX_ORDER_WAIT_SECONDS: u64 = 120;
 pub const PROPOSAL_RETRY_SECONDS: u64 = 60;
 
 pub const BLOCK_SIGNATURE_V1_TAG: &[u8; 16] = b"ABSL-BLOCKSIGN/1";
-pub const BLOCK_SIGNATURE_V1_LEN: usize = 16 + 32 * 5 + 8 * 3;
+pub const BLOCK_SIGNATURE_V1_LEN: usize = 16 + 32 * 6 + 8 * 4;
 
 /// How far back a new order event's time may be from when a key holder
 /// first sees it in a proposal: the events of the last minute, and a margin.
@@ -57,6 +60,10 @@ pub struct BlockSignatureV1 {
     /// of the last one (zero when there are none).
     pub event_count: u64,
     pub event_hash: [u8; 32],
+    /// The pool's judging log up to this block (`ABSL-JLOG/1`): how many
+    /// entries and the log's hash after the last (zero when empty).
+    pub judging_count: u64,
+    pub judging_hash: [u8; 32],
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -73,6 +80,7 @@ impl BlockSignatureV1 {
             || self.block_hash == [0; 32]
             || self.signed_at == 0
             || (self.event_count == 0) != (self.event_hash == [0; 32])
+            || (self.judging_count == 0) != (self.judging_hash == [0; 32])
         {
             return Err(ProtocolError::InvalidBlockSignature);
         }
@@ -93,6 +101,8 @@ impl BlockSignatureV1 {
         out[152..160].copy_from_slice(&self.signed_at.to_be_bytes());
         out[160..168].copy_from_slice(&self.event_count.to_be_bytes());
         out[168..200].copy_from_slice(&self.event_hash);
+        out[200..208].copy_from_slice(&self.judging_count.to_be_bytes());
+        out[208..240].copy_from_slice(&self.judging_hash);
         Ok(out)
     }
 
@@ -124,6 +134,8 @@ impl BlockSignatureV1 {
             signed_at: number(152),
             event_count: number(160),
             event_hash: field(168),
+            judging_count: number(200),
+            judging_hash: field(208),
         };
         record.validate()?;
         Ok(record)
@@ -138,7 +150,10 @@ impl BlockSignatureV1 {
 }
 
 impl SignedBlockSignatureV1 {
-    pub fn sign(record: BlockSignatureV1, committee_secret: &SecretKey) -> Result<Self, ProtocolError> {
+    pub fn sign(
+        record: BlockSignatureV1,
+        committee_secret: &SecretKey,
+    ) -> Result<Self, ProtocolError> {
         let secp = Secp256k1::new();
         let keypair = Keypair::from_secret_key(&secp, committee_secret);
         if XOnlyPublicKey::from_keypair(&keypair).0.serialize() != record.committee_key {
@@ -212,6 +227,8 @@ mod tests {
             signed_at: 1_000,
             event_count: 4,
             event_hash: [8; 32],
+            judging_count: 2,
+            judging_hash: [6; 32],
         };
         let signed = SignedBlockSignatureV1::sign(record.clone(), &secret(5)).unwrap();
         let bytes = signed.encode().unwrap();

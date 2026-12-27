@@ -194,6 +194,22 @@ impl BitcoinCoreClient {
         Self::new(address, path, username, password)
     }
 
+    /// One read-only RPC call, for checks outside the verifier (such as
+    /// `abslctl check-pool --node-rpc`).
+    pub fn read_call(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, BitcoinVerificationError> {
+        if !matches!(
+            method,
+            "getblockheader" | "getrawtransaction" | "getblockchaininfo"
+        ) {
+            return Err(BitcoinVerificationError::InvalidRequest);
+        }
+        self.call(method, params)
+    }
+
     fn call(&self, method: &str, params: Value) -> Result<Value, BitcoinVerificationError> {
         let id = NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed);
         let body = serde_json::to_vec(&json!({
@@ -693,7 +709,11 @@ impl BitcoinCoreQuorumVerifier {
         // a top-up spends one of them first, then the provider's.
         // A top-up or a move: the pool's outputs first, then the provider's.
         let inputs_fit = if provider_inputs_allowed {
-            let pool_inputs = transaction.input.iter().take_while(|input| of_pool(input)).count();
+            let pool_inputs = transaction
+                .input
+                .iter()
+                .take_while(|input| of_pool(input))
+                .count();
             pool_inputs > 0
                 && transaction
                     .input

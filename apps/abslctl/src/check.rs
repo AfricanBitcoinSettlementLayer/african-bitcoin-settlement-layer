@@ -22,18 +22,19 @@ use absl_engine::{
     lifecycle::PAID_APPEAL_WINDOW_SECONDS,
 };
 use absl_protocol::{
-    committee_seat::{SeatHolderClass, SignedCommitteeSeatV1},
-    sequencer_takeover::SignedSequencerTakeoverV1,
     block_signature::SignedBlockSignatureV1,
+    committee_seat::{SeatHolderClass, SignedCommitteeSeatV1},
     judge_vote::{
         JudgeDecisionV1, JudgeOutcome, JudgingBody, SignedJudgeDecisionV1, SignedJudgeVoteV1,
     },
+    judging_log::{JudgingEntryV1, next_log_hash},
     ledger_head::{JudgeListV1, SignedLedgerHeadV1, heads_conflict, judge_lists_commitment},
     pool_block::{PoolBlockDecision, SignedPoolBlockV1},
     pool_lifecycle::{
         PoolOrderActionKind, SignedPoolLifecycleEventV1, silent_provider_appeal_opens_at,
     },
     pool_registration::SignedPoolRegistrationV1,
+    sequencer_takeover::SignedSequencerTakeoverV1,
 };
 use serde_json::Value;
 
@@ -43,6 +44,23 @@ pub trait Source {
     /// # Errors
     /// Returns a description when the source cannot be reached.
     fn get(&self, path: &str) -> Result<(u16, Value), String>;
+}
+
+/// A Bitcoin node of the checker's own, asked about what the record says
+/// happened on Bitcoin.
+pub trait Chain {
+    /// The height of a block in the node's best chain, or `None` when the
+    /// block is not in it. `hash` in the byte order blocks are hashed in.
+    ///
+    /// # Errors
+    /// Returns a description when the node cannot be asked.
+    fn block_height(&self, hash: &[u8; 32]) -> Result<Option<u32>, String>;
+    /// A transaction's confirmations and the value of each output, or `None`
+    /// when the node does not know it. `txid` as block explorers show it.
+    ///
+    /// # Errors
+    /// Returns a description when the node cannot be asked.
+    fn transaction(&self, txid: &str) -> Result<Option<(u64, Vec<u64>)>, String>;
 }
 
 /// What a completed check found.
@@ -156,6 +174,24 @@ pub fn check_pool_against(
     pool_id: [u8; 32],
     sequencer_key: [u8; 32],
     kept_heads: &[SignedLedgerHeadV1],
+) -> Finding<Report> {
+    check_pool_on(source, pool_id, sequencer_key, kept_heads, None)
+}
+
+/// [`check_pool_against`], and with `chain`, also ask a Bitcoin node of the
+/// checker's own: each draw's value is a real block mined after the appeal
+/// was seen, and each refund the record calls paid is confirmed and pays
+/// the order's amount.
+///
+/// # Errors
+/// Returns the first thing found wrong, in plain words.
+#[allow(clippy::too_many_lines)]
+pub fn check_pool_on(
+    source: &dyn Source,
+    pool_id: [u8; 32],
+    sequencer_key: [u8; 32],
+    kept_heads: &[SignedLedgerHeadV1],
+    chain: Option<&dyn Chain>,
 ) -> Finding<Report> {
     let mut report = Report::default();
     let pool = format!("/v1/pools/{}", hex(&pool_id));
@@ -331,6 +367,8 @@ pub fn check_pool_against(
     let mut not_shown = 0_u64;
     // The order events each block pins: (block, event count, last hash).
     let mut pins: Vec<(u64, u64, [u8; 32])> = Vec::new();
+    // The judging log each block pins: (block, entry count, log hash).
+    let mut judging_pins: Vec<(u64, u64, [u8; 32])> = Vec::new();
     for sequence in 1..=head_sequence {
         let block = SignedPoolBlockV1::decode(&unhex(text(
             &fetch(source, &format!("{pool}/blocks/{sequence}"))?,
@@ -366,13 +404,17 @@ pub fn check_pool_against(
                 for text in signed
                     .get("signatures_hex")
                     .and_then(Value::as_array)
-                    .ok_or_else(|| format!("block {sequence}: the signatures answer is malformed"))?
+                    .ok_or_else(|| {
+                        format!("block {sequence}: the signatures answer is malformed")
+                    })?
                 {
                     let signature = SignedBlockSignatureV1::decode(&unhex(
                         text.as_str()
                             .ok_or_else(|| format!("block {sequence}: a signature is not text"))?,
                     )?)
-                    .map_err(|_| format!("block {sequence}: a key holder's signature is invalid"))?;
+                    .map_err(|_| {
+                        format!("block {sequence}: a key holder's signature is invalid")
+                    })?;
                     let record = &signature.record;
                     if record.pool_id != pool_id
                         || record.chain_genesis_hash != registered.chain_genesis_hash
@@ -394,6 +436,18 @@ pub fn check_pool_against(
                             }
                         }
                         _ => pins.push((sequence, record.event_count, record.event_hash)),
+                    }
+                    match judging_pins.last() {
+                        Some((at, count, hash)) if *at == sequence => {
+                            if (*count, *hash) != (record.judging_count, record.judging_hash) {
+                                return Err(format!(
+                                    "block {sequence}: its key holders pin different judging logs"
+                                ));
+                            }
+                        }
+                        _ => {
+                            judging_pins.push((sequence, record.judging_count, record.judging_hash))
+                        }
                     }
                 }
                 if by.len() < threshold {
@@ -496,13 +550,12 @@ pub fn check_pool_against(
                 Some((new_key, events)) if index as u64 >= events => new_key,
                 _ => sequencer_key,
             };
-            let event =
-                SignedPoolLifecycleEventV1::decode(&bytes, &signer).map_err(|_| {
-                    format!(
-                        "event {} is not a valid record of this sequencer",
-                        index + 1
-                    )
-                })?;
+            let event = SignedPoolLifecycleEventV1::decode(&bytes, &signer).map_err(|_| {
+                format!(
+                    "event {} is not a valid record of this sequencer",
+                    index + 1
+                )
+            })?;
             event
                 .verify(&signer)
                 .map_err(|_| format!("event {}: a signature is invalid", index + 1))?;
@@ -604,19 +657,25 @@ pub fn check_pool_against(
         let mut last = 0_u64;
         for (block, count, hash) in &pins {
             if *count < last {
-                return Err(format!("block {block} pins fewer order events than the block before it"));
+                return Err(format!(
+                    "block {block} pins fewer order events than the block before it"
+                ));
             }
             last = *count;
             let expected = match usize::try_from(*count).map_err(|_| "event count")? {
                 0 => [0; 32],
                 count => events
                     .get(count - 1)
-                    .ok_or_else(|| format!("block {block} pins order events the record does not hold"))?
+                    .ok_or_else(|| {
+                        format!("block {block} pins order events the record does not hold")
+                    })?
                     .event_hash()
                     .map_err(|_| "an event cannot be hashed".to_owned())?,
             };
             if expected != *hash {
-                return Err(format!("block {block} pins order events that are not the record's"));
+                return Err(format!(
+                    "block {block} pins order events that are not the record's"
+                ));
             }
         }
         report.checked.push(format!(
@@ -670,7 +729,9 @@ pub fn check_pool_against(
     // ---- Judging --------------------------------------------------------
     let threshold = stage.map(|stage| stage.rules().threshold);
     let mut outside_draws = 0_u64;
+    let mut drawn_on_chain = 0_u64;
     let mut refunds_closed = 0_u64;
+    let mut refunds_on_chain = 0_u64;
     for (order_id, stage_now) in &stages {
         if !matches!(stage_now, Stage::Appealed | Stage::ReleasedAfterAppeal) {
             continue;
@@ -857,6 +918,28 @@ pub fn check_pool_against(
                         "order {name}: the judges asked are not the ones the draw picks from the published list"
                     ));
                 }
+                if let Some(chain) = chain {
+                    let seen = listed
+                        .get("seen_at_height")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| {
+                            format!("order {name}: the list does not say when the appeal was seen")
+                        })?;
+                    match chain.block_height(&entropy)? {
+                        Some(height) if u64::from(height) > seen => {}
+                        Some(_) => {
+                            return Err(format!(
+                                "order {name}: the draw's block is not newer than the list it drew from"
+                            ));
+                        }
+                        None => {
+                            return Err(format!(
+                                "order {name}: the draw's value is not a block in your node's chain"
+                            ));
+                        }
+                    }
+                    drawn_on_chain += 1;
+                }
                 outside_draws += 1;
             }
             JudgingBody::KeyHolders | JudgingBody::KeyHoldersSecondVote => {
@@ -907,6 +990,33 @@ pub fn check_pool_against(
                     "order {name}: the refund is not the order's full amount"
                 ));
             }
+            if let Some(chain) = chain {
+                let txid = text(&refund, "txid")?;
+                let sats = refund
+                    .get("refund_sats")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                match chain.transaction(txid)? {
+                    Some((confirmations, outputs)) if confirmations >= 6 => {
+                        if !outputs.contains(&sats) {
+                            return Err(format!(
+                                "order {name}: the refund transaction on your node pays no output of the order's amount"
+                            ));
+                        }
+                    }
+                    Some((confirmations, _)) => {
+                        return Err(format!(
+                            "order {name} was closed as refunded, but its refund has {confirmations} confirmation(s) on your node"
+                        ));
+                    }
+                    None => {
+                        return Err(format!(
+                            "order {name} was closed as refunded, but your node does not know its refund transaction"
+                        ));
+                    }
+                }
+                refunds_on_chain += 1;
+            }
             refunds_closed += 1;
         }
     }
@@ -918,6 +1028,143 @@ pub fn check_pool_against(
         report.checked.push(format!(
             "draws: {outside_draws} outside-judge draw(s) repeated from the published list of who could be drawn; the judges asked are the ones it picks"
         ));
+    }
+
+    // ---- Judging log pinned by the key holders ---------------------------
+    if judging_pins.iter().any(|(_, count, _)| *count > 0) {
+        let mut log: Vec<(JudgingEntryV1, [u8; 32])> = Vec::new();
+        let mut hash = [0; 32];
+        loop {
+            let page = fetch(
+                source,
+                &format!("{pool}/judging/log?from={}", log.len() + 1),
+            )?;
+            let entries = page
+                .get("entries")
+                .and_then(Value::as_array)
+                .ok_or("the judging log answer has no entries")?;
+            if entries.is_empty() {
+                break;
+            }
+            for item in entries {
+                let bytes = unhex(text(item, "entry_hex")?)?;
+                let entry = JudgingEntryV1::decode(&bytes).map_err(|_| {
+                    format!("judging log entry {}: not a valid entry", log.len() + 1)
+                })?;
+                hash = next_log_hash(&hash, &bytes);
+                if fixed32(text(item, "log_hash")?)? != hash {
+                    return Err(format!(
+                        "judging log entry {}: the log's hashes do not chain",
+                        log.len() + 1
+                    ));
+                }
+                log.push((entry, hash));
+            }
+        }
+        let mut last = 0_u64;
+        for (block, count, pinned) in &judging_pins {
+            if *count < last {
+                return Err(format!(
+                    "block {block} pins fewer judging entries than the block before it"
+                ));
+            }
+            last = *count;
+            let expected = match usize::try_from(*count).map_err(|_| "judging count")? {
+                0 => [0; 32],
+                count => {
+                    log.get(count - 1)
+                        .ok_or_else(|| {
+                            format!("block {block} pins judging entries the log does not hold")
+                        })?
+                        .1
+                }
+            };
+            if expected != *pinned {
+                return Err(format!(
+                    "block {block} pins a judging log that is not the service's"
+                ));
+            }
+        }
+        // Each logged decision is the votes logged for its round, by judges
+        // that round drew, and is the decision the judging route shows.
+        let mut logged_votes = 0_u64;
+        for (entry, _) in &log {
+            match entry {
+                JudgingEntryV1::Vote { vote, .. } => {
+                    let drawn = log.iter().any(|(entry, _)| {
+                        matches!(entry, JudgingEntryV1::Draw { order_id, round, judges, .. }
+                            if *order_id == vote.record.order_id
+                                && *round == vote.record.round
+                                && judges.contains(&vote.record.judge_key))
+                    });
+                    if !drawn {
+                        return Err(format!(
+                            "order {}: the judging log counts a vote by a judge its round did not draw",
+                            short(&vote.record.order_id)
+                        ));
+                    }
+                    logged_votes += 1;
+                }
+                JudgingEntryV1::Decision { decision } => {
+                    let record = &decision.record;
+                    let of_round: Vec<SignedJudgeVoteV1> = log
+                        .iter()
+                        .filter_map(|(entry, _)| match entry {
+                            JudgingEntryV1::Vote { vote, .. }
+                                if vote.record.order_id == record.order_id
+                                    && vote.record.round == record.round =>
+                            {
+                                Some(vote.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if JudgeDecisionV1::votes_commitment_for(&of_round)
+                        .map_err(|_| "a logged vote cannot be encoded")?
+                        != record.votes_commitment
+                    {
+                        return Err(format!(
+                            "order {}: the logged decision is not the votes logged for its round",
+                            short(&record.order_id)
+                        ));
+                    }
+                    let shown = fetch(
+                        source,
+                        &format!("{pool}/orders/{}/judging", hex(&record.order_id)),
+                    )?;
+                    let published = shown
+                        .get("decision")
+                        .and_then(|decision| decision.get("decision_hex"))
+                        .and_then(Value::as_str)
+                        .map(unhex)
+                        .transpose()?;
+                    if published.as_deref()
+                        != Some(
+                            decision
+                                .encode()
+                                .map_err(|_| "a logged decision cannot be encoded")?
+                                .as_slice(),
+                        )
+                    {
+                        return Err(format!(
+                            "order {}: the decision the service shows is not the one in the judging log",
+                            short(&record.order_id)
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        report.checked.push(format!(
+            "judging log: {} entries, chained; the key holders pinned {last} with the blocks they signed; {logged_votes} vote(s) by drawn judges; every logged decision is its round's logged votes",
+            log.len()
+        ));
+        if (last as usize) < log.len() {
+            report.not_checked.push(format!(
+                "the {} newest judging entr(ies): no block the key holders signed pins them yet",
+                log.len() - last as usize
+            ));
+        }
     }
 
     // ---- Signed heads ----------------------------------------------------
@@ -1115,18 +1362,35 @@ pub fn check_pool_against(
                 .to_owned(),
         );
     }
-    report.not_checked.push(
-        "anything on Bitcoin: that the collateral exists, that the seats' keys are the keys in its script, that a draw value is a real block"
-            .to_owned(),
-    );
-    if refunds_closed > 0 {
-        report.not_checked.push(format!(
-            "that the {refunds_closed} refund(s) the service records as paid are confirmed on Bitcoin; look the transaction up on your own node"
-        ));
+    if chain.is_some() {
+        if drawn_on_chain > 0 {
+            report.checked.push(format!(
+                "Bitcoin: {drawn_on_chain} draw value(s) are blocks in your node's chain, each mined after its appeal was seen"
+            ));
+        }
+        if refunds_on_chain > 0 {
+            report.checked.push(format!(
+                "Bitcoin: {refunds_on_chain} refund(s) confirmed at least six times on your node, each paying the order's amount"
+            ));
+        }
+        report.not_checked.push(
+            "the collateral itself on Bitcoin: that it exists and that the seats' keys are the keys in its script"
+                .to_owned(),
+        );
+    } else {
+        report.not_checked.push(
+            "anything on Bitcoin: that the collateral exists, that the seats' keys are the keys in its script, that a draw value is a real block. Check with --node-rpc"
+                .to_owned(),
+        );
+        if refunds_closed > 0 {
+            report.not_checked.push(format!(
+                "that the {refunds_closed} refund(s) the service records as paid are confirmed on Bitcoin; check with --node-rpc"
+            ));
+        }
     }
     if outside_draws > 0 {
         report.not_checked.push(format!(
-            "that the list behind the {outside_draws} outside-judge draw(s) is complete and was fixed before the draw block: a payer can look for its own key, and only someone who read the list before that block can vouch for the timing"
+            "that the list behind the {outside_draws} outside-judge draw(s) is complete and was fixed before the draw block: a payer that finds itself left off sends its registration to a key holder, who refuses blocks until the service shows why; only someone who read the list before that block can vouch for the timing"
         ));
     }
     report.not_checked.push(

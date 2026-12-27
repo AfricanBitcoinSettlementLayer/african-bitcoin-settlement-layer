@@ -174,6 +174,14 @@ impl SqliteSequencerStore {
                 to_i64(now)?
             ],
         )?;
+        super::judging_log::append_judging_entry(
+            &transaction,
+            pool_id,
+            &absl_protocol::judging_log::JudgingEntryV1::Filing {
+                filing: evidence.clone(),
+                filed_at: now,
+            },
+        )?;
         // Everyone expected has filed: the window closes now, and the
         // judges' 12 hours start.
         if now >= evidence_closes_at(&transaction, pool_id, order_id, &draw)? {
@@ -188,6 +196,14 @@ impl SqliteSequencerStore {
                     i64::from(draw.round),
                     to_i64(deadline)?
                 ],
+            )?;
+            super::judging_log::note_deadline(
+                &transaction,
+                pool_id,
+                order_id,
+                draw.round,
+                draw.deadline,
+                now,
             )?;
         }
         transaction.commit()?;
@@ -345,6 +361,14 @@ impl SqliteSequencerStore {
                                 i64::from(draw.round),
                                 to_i64(STATEMENT_DELAY_EXTENSION_SECONDS)?
                             ],
+                        )?;
+                        super::judging_log::note_deadline(
+                            &transaction,
+                            pool_id,
+                            order_id,
+                            draw.round,
+                            draw.deadline,
+                            now,
                         )?;
                     }
                 }

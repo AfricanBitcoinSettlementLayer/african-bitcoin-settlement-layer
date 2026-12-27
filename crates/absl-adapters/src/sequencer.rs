@@ -56,7 +56,8 @@ use absl_engine::committee::{
 
 /// How long the judges of each round have to answer before the next step:
 /// 12 hours for every round, so a case is open through a night in any region.
-pub const JUDGE_ANSWER_WINDOW_SECONDS: u64 = 12 * 60 * 60;
+pub const JUDGE_ANSWER_WINDOW_SECONDS: u64 =
+    absl_protocol::judging_log::JUDGE_ANSWER_WINDOW_SECONDS;
 /// How long the key holders have to sign a decided refund before the ones who
 /// have not signed are put on hold.
 pub const REFUND_SIGNING_WINDOW_SECONDS: u64 = 12 * 60 * 60;
@@ -504,7 +505,20 @@ CREATE TABLE IF NOT EXISTS sequencer_block_proposals (
     notes TEXT NOT NULL,
     proposed_at INTEGER NOT NULL CHECK(proposed_at > 0),
     event_count INTEGER NOT NULL DEFAULT 0,
-    event_hash BLOB NOT NULL DEFAULT X'0000000000000000000000000000000000000000000000000000000000000000'
+    event_hash BLOB NOT NULL DEFAULT X'0000000000000000000000000000000000000000000000000000000000000000',
+    judging_count INTEGER NOT NULL DEFAULT 0,
+    judging_hash BLOB NOT NULL DEFAULT X'0000000000000000000000000000000000000000000000000000000000000000'
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_judging_log (
+    pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
+    sequence INTEGER NOT NULL CHECK(sequence > 0),
+    entry BLOB NOT NULL,
+    log_hash BLOB NOT NULL CHECK(length(log_hash) = 32),
+    PRIMARY KEY (pool_id, sequence)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sequencer_pinned_judging (
+    pool_id BLOB PRIMARY KEY CHECK(length(pool_id) = 32),
+    judging_count INTEGER NOT NULL CHECK(judging_count >= 0)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sequencer_pinned_events (
     pool_id BLOB PRIMARY KEY CHECK(length(pool_id) = 32),
@@ -2070,6 +2084,14 @@ impl SqliteSequencerStore {
                 encoded.as_slice()
             ],
         )?;
+        judging_log::append_judging_entry(
+            &transaction,
+            pool_id,
+            &absl_protocol::judging_log::JudgingEntryV1::Vote {
+                vote: vote.clone(),
+                received_at: now,
+            },
+        )?;
         transaction.execute(
             "UPDATE sequencer_judge_draw_members SET answered_at=?5 WHERE pool_id=?1 AND order_id=?2 AND round=?3 AND judge_key=?4",
             params![
@@ -2081,10 +2103,13 @@ impl SqliteSequencerStore {
             ],
         )?;
         if outside {
-            transaction.execute(
-                "DELETE FROM sequencer_judging_duty WHERE payer_key=?1",
-                params![record.judge_key.as_slice()],
-            )?;
+            // Serving clears the count for the whole business.
+            for key in same_business_keys(&transaction, &record.judge_key)? {
+                transaction.execute(
+                    "DELETE FROM sequencer_judging_duty WHERE payer_key=?1",
+                    params![key.as_slice()],
+                )?;
+            }
         } else {
             transaction.execute(
                 "DELETE FROM sequencer_key_holder_holds WHERE pool_id=?1 AND order_id=?2 AND operator_key=?3",
@@ -2194,6 +2219,13 @@ impl SqliteSequencerStore {
                 order_id.as_slice(),
                 decision.encode()?.as_slice()
             ],
+        )?;
+        judging_log::append_judging_entry(
+            &transaction,
+            pool_id,
+            &absl_protocol::judging_log::JudgingEntryV1::Decision {
+                decision: decision.clone(),
+            },
         )?;
         // The case is closed: nobody is left owing an answer on it.
         transaction.execute(
@@ -2409,7 +2441,7 @@ impl SqliteSequencerStore {
                 params![pool_id.as_slice(), order_id.as_slice()],
                 |row| row.get(0),
             )?;
-            let refund_sats = absl_engine::dispute::refund_award_sats(positive(principal)?, 0)
+            let refund_sats = absl_engine::ruling::refund_award_sats(positive(principal)?, 0)
                 .map_err(|_| SequencerStoreError::IntegerRange)?;
             claims.push((
                 pool_id,
@@ -4223,13 +4255,17 @@ impl SqliteSequencerStore {
         let outcome = process_pool_batch(&mut book, revision, conditions, block_time, &requests)
             .map_err(|_| SequencerStoreError::Corrupt("batch calculator rejected ledger state"))?;
         let mut entries = outcome.block_entries();
-        entries.extend(refused.iter().map(|request| absl_protocol::pool_block::PoolBlockEntryV1 {
-            queue_sequence: request.queue_sequence,
-            order_id: request.order_id,
-            sats_amount: request.sats,
-            request_commitment: request.request_commitment,
-            decision: absl_protocol::pool_block::PoolBlockDecision::RejectedCapacity,
-        }));
+        entries.extend(
+            refused
+                .iter()
+                .map(|request| absl_protocol::pool_block::PoolBlockEntryV1 {
+                    queue_sequence: request.queue_sequence,
+                    order_id: request.order_id,
+                    sats_amount: request.sats,
+                    request_commitment: request.request_commitment,
+                    decision: absl_protocol::pool_block::PoolBlockDecision::RejectedCapacity,
+                }),
+        );
         entries.sort_by_key(|entry| entry.queue_sequence);
         let active_after = outcome.active_exposure_after_sats;
         let net_base = registration.record.net_base_sats();
@@ -4259,7 +4295,10 @@ impl SqliteSequencerStore {
         } else if block_sequence != 1 {
             return Err(SequencerStoreError::Corrupt("missing preceding pool block"));
         }
-        let mut answered: Vec<u64> = requests.iter().map(|request| request.queue_sequence).collect();
+        let mut answered: Vec<u64> = requests
+            .iter()
+            .map(|request| request.queue_sequence)
+            .collect();
         answered.extend(refused.iter().map(|request| request.queue_sequence));
         let mut notes_for = Vec::new();
         for (request, decision) in &outcome.requests {
@@ -5724,14 +5763,20 @@ fn missed_judging_draws(
     connection: &Connection,
     payer_key: &[u8; 32],
 ) -> Result<u32, SequencerStoreError> {
-    let missed: Option<i64> = connection
-        .query_row(
-            "SELECT missed_since_served FROM sequencer_judging_duty WHERE payer_key=?1",
-            params![payer_key.as_slice()],
-            |row| row.get(0),
-        )
-        .optional()?;
-    u32::try_from(missed.unwrap_or(0)).map_err(|_| SequencerStoreError::IntegerRange)
+    // Counted per business: a draw a business missed under one key holds
+    // the orders of all its keys.
+    let mut missed = 0_i64;
+    for key in same_business_keys(connection, payer_key)? {
+        let count: Option<i64> = connection
+            .query_row(
+                "SELECT missed_since_served FROM sequencer_judging_duty WHERE payer_key=?1",
+                params![key.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        missed = missed.saturating_add(count.unwrap_or(0));
+    }
+    u32::try_from(missed).map_err(|_| SequencerStoreError::IntegerRange)
 }
 
 fn provider_is_admitted(
@@ -5800,6 +5845,17 @@ fn judging_context(
     pool_id: PoolId,
     order_id: [u8; 32],
 ) -> Result<JudgingContext, SequencerStoreError> {
+    judging_context_of(connection, pool_id, order_id, true)
+}
+
+/// The parties and seats of a case; with `appealed`, only while the order
+/// is still appealed.
+fn judging_context_of(
+    connection: &Connection,
+    pool_id: PoolId,
+    order_id: [u8; 32],
+    appealed: bool,
+) -> Result<JudgingContext, SequencerStoreError> {
     let registration: Vec<u8> = connection
         .query_row(
             "SELECT registration FROM sequencer_pools WHERE pool_id=?1",
@@ -5816,7 +5872,7 @@ fn judging_context(
         .find(|(_, id)| *id == order_id)
         .map(|(summary, _)| summary)
         .ok_or(SequencerStoreError::OrderNotAccepted)?;
-    if order.phase != OrderPhase::Appealed {
+    if appealed && order.phase != OrderPhase::Appealed {
         return Err(SequencerStoreError::OrderNotAppealed);
     }
     let stage = connection
@@ -5864,9 +5920,12 @@ fn order_ids(
     rows.iter().map(|id| fixed::<32>(id, "order id")).collect()
 }
 
-/// Registered payers who may judge this case: active on this chain, not the
-/// payer in the dispute, not the provider itself or affiliated with it, and
-/// holding no seat on this pool.
+/// Registered payers who may judge this case, one key per business: active
+/// on this chain, not of the business that appealed, not of a business with
+/// any key affiliated with the provider or with a seat holder of this pool,
+/// and holding no seat on this pool. Each business is listed once, under its
+/// lowest active key, so a business with many keys has one chance in the draw
+/// and two judges of one case never come from the same business.
 fn eligible_outside_judges(
     connection: &Connection,
     sequencer_key: &[u8; 32],
@@ -5876,28 +5935,147 @@ fn eligible_outside_judges(
     now: u64,
 ) -> Result<Vec<[u8; 32]>, SequencerStoreError> {
     let mut statement = connection.prepare(
-        "SELECT registration FROM sequencer_payers WHERE chain_genesis_hash=?1 AND suspended=0 ORDER BY payer_key",
+        "SELECT registration, suspended FROM sequencer_payers WHERE chain_genesis_hash=?1 ORDER BY payer_key",
     )?;
     let rows = statement
         .query_map(params![context.chain.as_slice()], |row| {
-            row.get::<_, Vec<u8>>(0)
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    let mut eligible = Vec::new();
-    for bytes in rows {
+    let mut records = Vec::new();
+    for (bytes, suspended) in rows {
         let registration = SignedPayerRegistrationV1::decode(&bytes)?;
-        let record = &registration.record;
-        if registration.verify_from(sequencer_key).is_ok()
-            && record.is_valid_at(now)
-            && record.payer_key != context.payer_key
-            && record.payer_key != context.provider_key
-            && record.affiliated_provider_key != context.provider_key
-            && !context.seat_operators.contains(&record.payer_key)
-        {
-            eligible.push(record.payer_key);
+        if registration.verify_from(sequencer_key).is_ok() {
+            records.push((registration.record, suspended != 0));
         }
     }
+    // Businesses that may not judge: the appealing payer's, and any with a
+    // key tied to the provider or to a seat holder, under any registration,
+    // suspended or expired included.
+    let excluded: Vec<[u8; 32]> = records
+        .iter()
+        .filter(|(record, _)| {
+            record.payer_key == context.payer_key
+                || record.payer_key == context.provider_key
+                || record.affiliated_provider_key == context.provider_key
+                || context.seat_operators.contains(&record.payer_key)
+                || context
+                    .seat_operators
+                    .contains(&record.affiliated_provider_key)
+        })
+        .map(|(record, _)| record.identity_commitment)
+        .collect();
+    let mut eligible: Vec<[u8; 32]> = Vec::new();
+    let mut listed: Vec<[u8; 32]> = Vec::new();
+    // Rows are in key order, so the first active key of a business is its
+    // lowest.
+    for (record, suspended) in &records {
+        if *suspended
+            || !record.is_valid_at(now)
+            || excluded.contains(&record.identity_commitment)
+            || listed.contains(&record.identity_commitment)
+        {
+            continue;
+        }
+        listed.push(record.identity_commitment);
+        eligible.push(record.payer_key);
+    }
     Ok(eligible)
+}
+
+/// Why a registered payer is, or is not, on an order's first judge list.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum JudgeListAnswer {
+    Listed,
+    /// Another key of its business is listed: that key's registration.
+    SameBusinessListed(SignedPayerRegistrationV1),
+    /// Its business is a party to the case or tied to the provider or a seat
+    /// holder: the registration that shows it.
+    Conflict(SignedPayerRegistrationV1),
+    /// Suspended by the registrar. The service's word; there is no signed
+    /// record of it.
+    Suspended,
+    /// The registration is not valid now.
+    NotValid,
+    /// The service knows no such payer.
+    NotRegistered,
+    /// None of the above: it should be on the list.
+    Unexplained,
+}
+
+impl SqliteSequencerStore {
+    /// Why `payer_key` is or is not on the first judge list of an order, with
+    /// the registration that proves it where there is one.
+    pub fn judge_list_answer(
+        &self,
+        pool_id: PoolId,
+        order_id: [u8; 32],
+        payer_key: [u8; 32],
+        now: u64,
+    ) -> Result<JudgeListAnswer, SequencerStoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let listed = judge_candidates(&connection, pool_id, order_id, 1)?;
+        if listed.contains(&payer_key) {
+            return Ok(JudgeListAnswer::Listed);
+        }
+        let context = judging_context_of(&connection, pool_id, order_id, false)?;
+        let mut statement = connection.prepare(
+            "SELECT registration, suspended FROM sequencer_payers WHERE chain_genesis_hash=?1 ORDER BY payer_key",
+        )?;
+        let rows = statement
+            .query_map(params![context.chain.as_slice()], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut all = Vec::new();
+        for (bytes, suspended) in rows {
+            let registration = SignedPayerRegistrationV1::decode(&bytes)?;
+            if registration.verify_from(&self.sequencer_key).is_ok() {
+                all.push((registration, suspended != 0));
+            }
+        }
+        let Some((own, suspended)) = all
+            .iter()
+            .find(|(registration, _)| registration.record.payer_key == payer_key)
+            .cloned()
+        else {
+            return Ok(JudgeListAnswer::NotRegistered);
+        };
+        let business = own.record.identity_commitment;
+        let same: Vec<&SignedPayerRegistrationV1> = all
+            .iter()
+            .map(|(registration, _)| registration)
+            .filter(|registration| registration.record.identity_commitment == business)
+            .collect();
+        if let Some(conflict) = same.iter().find(|registration| {
+            let record = &registration.record;
+            record.payer_key == context.payer_key
+                || record.payer_key == context.provider_key
+                || record.affiliated_provider_key == context.provider_key
+                || context.seat_operators.contains(&record.payer_key)
+                || context
+                    .seat_operators
+                    .contains(&record.affiliated_provider_key)
+        }) {
+            return Ok(JudgeListAnswer::Conflict((*conflict).clone()));
+        }
+        if let Some(other) = same
+            .iter()
+            .find(|registration| listed.contains(&registration.record.payer_key))
+        {
+            return Ok(JudgeListAnswer::SameBusinessListed((*other).clone()));
+        }
+        if suspended {
+            return Ok(JudgeListAnswer::Suspended);
+        }
+        if !own.record.is_valid_at(now) {
+            return Ok(JudgeListAnswer::NotValid);
+        }
+        Ok(JudgeListAnswer::Unexplained)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5956,13 +6134,19 @@ fn write_judge_draw(
     // Returned in key order, the same order `judging` reads them back in.
     let mut judges = judges;
     judges.sort_unstable();
-    Ok(JudgeDraw {
+    let draw = JudgeDraw {
         round,
         step,
         opened_at: now,
         deadline,
         judges: judges.into_iter().map(|key| (key, None)).collect(),
-    })
+    };
+    judging_log::append_judging_entry(
+        transaction,
+        pool_id,
+        &judging_log::draw_entry(order_id, &draw, entropy),
+    )?;
+    Ok(draw)
 }
 
 /// The published list of who could be drawn in one round, in key order.
@@ -6158,7 +6342,6 @@ fn require_collateral_gate(
     Ok(())
 }
 
-
 /// How long an order the free notes cannot cover waits for notes before a
 /// block refuses it. Shorter than the key holders' limit, so the refusal is
 /// in a block before they would refuse to sign.
@@ -6200,7 +6383,15 @@ pub(super) fn apply_block(
     }
     transaction.execute(
         "UPDATE sequencer_pools SET next_block_sequence = ?2, head_hash = ?3 WHERE pool_id = ?1",
-        params![pool_id.as_slice(), to_i64(block_sequence.checked_add(1).ok_or(SequencerStoreError::IntegerRange)?)?, hash.as_slice()],
+        params![
+            pool_id.as_slice(),
+            to_i64(
+                block_sequence
+                    .checked_add(1)
+                    .ok_or(SequencerStoreError::IntegerRange)?
+            )?,
+            hash.as_slice()
+        ],
     )?;
     Ok(())
 }
@@ -6674,11 +6865,11 @@ mod notes;
 pub use notes::{PoolNotes, PresignedRefund};
 mod exit;
 pub use exit::{EXIT_APPEAL_WINDOW_SECONDS, ExitRelease, ExitStatus};
-mod renewal;
 mod fee_bump;
 mod pool_move;
-pub use pool_move::{MoveTarget, PoolMove};
+mod renewal;
 pub use fee_bump::{ReplacedSpend, replacement_feerate};
+pub use pool_move::{MoveTarget, PoolMove};
 pub use renewal::{
     NOTE_NO_ORDERS_AFTER_BLOCKS, NOTE_RENEW_AFTER_BLOCKS, NoteAge, NoteAges, NoteRenewal,
 };
@@ -6695,7 +6886,9 @@ mod carry;
 pub use carry::CarrySnapshot;
 
 mod cosign;
+mod judging_log;
 pub use cosign::{BlockProposal, WaitingOrder};
+pub use judging_log::JudgingLogEntry;
 pub use takeover::TakeoverRecord;
 mod top_up;
 pub use top_up::{TOP_UP_SIGNING_WINDOW_SECONDS, TopUpFunding, TopUpSigning};

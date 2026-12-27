@@ -5,14 +5,13 @@
 
 pub mod block_signature;
 pub mod committee_seat;
-pub mod dispute_case;
-pub mod dispute_vote;
 pub mod errors;
 pub mod evidence;
 pub mod exposure;
 pub mod fiat_offer;
 pub mod invoice_binding;
 pub mod judge_vote;
+pub mod judging_log;
 pub mod keyfile;
 pub mod keys;
 pub mod ledger_head;

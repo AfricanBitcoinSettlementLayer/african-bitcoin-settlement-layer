@@ -204,6 +204,11 @@ impl Fixture {
     }
 
     fn register_payer(&self, seed: u8) {
+        self.register_payer_of(seed, [seed; 32]);
+    }
+
+    /// Register payer `seed` as a key of the business `business`.
+    fn register_payer_of(&self, seed: u8, business: [u8; 32]) {
         self.store
             .register_payer(
                 &SignedPayerRegistrationV1::sign(
@@ -211,7 +216,7 @@ impl Fixture {
                         chain_genesis_hash: CHAIN,
                         payer_key: key(seed),
                         registrar_key: key(SEQUENCER),
-                        identity_commitment: [0x1d; 32],
+                        identity_commitment: business,
                         affiliated_provider_key: [0; 32],
                         registered_at: 1,
                         valid_until: 30 * 86_400 + 1,
@@ -1128,6 +1133,104 @@ fn stage_two(name: &str) -> (Fixture, [u8; 32]) {
         Some(CommitteeStage::Two)
     );
     (fixture, pool_id)
+}
+
+#[test]
+fn a_business_with_many_keys_has_one_chance_and_never_judges_its_own_case() {
+    let (fixture, pool_id) = stage_two("one-business-one-chance");
+    // Six keys of one business, one key of the appealing payer's own
+    // business, and three businesses with one key each.
+    for seed in 52..=57 {
+        fixture.register_payer_of(seed, [0xb1; 32]);
+    }
+    fixture.register_payer_of(58, [PAYER; 32]);
+    for seed in 59..=61 {
+        fixture.register_payer(seed);
+    }
+    let appealed_at = fixture.appealed_order(pool_id, 61, 100);
+    let draw = fixture
+        .store
+        .open_judging(pool_id, [61; 32], [1; 32], appealed_at + 100)
+        .unwrap();
+    let (_, rounds) = fixture
+        .store
+        .judging_candidates(pool_id, [61; 32])
+        .unwrap()
+        .unwrap();
+    // The business of six keys is listed once, under its lowest key; the
+    // appealing payer's other key is not listed at all.
+    let listed = seeds_of_keys(&rounds[0].1);
+    let lowest = (52..=57_u8).min_by_key(|seed| key(*seed)).unwrap();
+    let mut expected = vec![lowest, 59, 60, 61];
+    expected.sort_unstable();
+    assert_eq!(listed, expected);
+    let judges = seeds_of(&draw.judges);
+    assert_eq!(judges.len(), 3);
+    assert!(judges.iter().all(|seed| expected.contains(seed)));
+}
+
+#[test]
+fn every_draw_statement_vote_and_decision_goes_in_the_judging_log_the_key_holders_pin() {
+    use JudgeOutcome::{NoRefund, Refund};
+    use absl_protocol::judging_log::{JudgingEntryV1, next_log_hash};
+    let (fixture, pool_id) = stage_two("judging-log");
+    for seed in 52..=62 {
+        fixture.register_payer(seed);
+    }
+    let appealed_at = fixture.appealed_order(pool_id, 61, 100);
+    let opened = appealed_at + 100;
+    let draw = fixture
+        .store
+        .open_judging(pool_id, [61; 32], [1; 32], opened)
+        .unwrap();
+    let judges = seeds_of(&draw.judges);
+    fixture
+        .vote(pool_id, 61, judges[0], Refund, opened + 10)
+        .unwrap();
+    fixture
+        .vote(pool_id, 61, judges[1], NoRefund, opened + 20)
+        .unwrap();
+    let decision = fixture
+        .vote(pool_id, 61, judges[2], Refund, opened + 30)
+        .unwrap()
+        .unwrap();
+    let log = fixture.store.judging_log(pool_id, 1).unwrap();
+    let mut hash = [0; 32];
+    let mut kinds = Vec::new();
+    for item in &log {
+        hash = next_log_hash(&hash, &item.entry);
+        assert_eq!(item.log_hash, hash);
+        kinds.push(match JudgingEntryV1::decode(&item.entry).unwrap() {
+            JudgingEntryV1::Draw { judges: drawn, .. } => {
+                let mut expected: Vec<[u8; 32]> = draw.judges.iter().map(|(k, _)| *k).collect();
+                expected.sort_unstable();
+                assert_eq!(drawn, expected);
+                "draw"
+            }
+            JudgingEntryV1::Deadline { .. } => "deadline",
+            JudgingEntryV1::Filing { .. } => "filing",
+            JudgingEntryV1::Vote { .. } => "vote",
+            JudgingEntryV1::Decision { decision: logged } => {
+                assert_eq!(logged, decision);
+                "decision"
+            }
+        });
+    }
+    // Both statements in: the votes' 12 hours start, and the deadline moves.
+    assert_eq!(
+        kinds,
+        vec![
+            "draw", "filing", "filing", "deadline", "vote", "vote", "vote", "decision"
+        ]
+    );
+    // The next block the key holders sign pins the whole log.
+    let proposal = fixture
+        .store
+        .propose_block(pool_id, opened + 60, opened + 60, &secret(SEQUENCER))
+        .unwrap()
+        .unwrap();
+    assert_eq!(proposal.judging_count, log.len() as u64);
+    assert_eq!(proposal.judging_hash, hash);
 }
 
 #[test]
@@ -2109,11 +2212,13 @@ fn a_split_refund_goes_to_a_second_vote_and_then_binds_everyone_to_sign() {
     // provider signed in advance, at a higher fee, and the key holders sign
     // again.
     let order = [61; 32];
-    assert!(fixture
-        .store
-        .bump_presigned_refund(pool_id, order, late + 200)
-        .unwrap()
-        .is_none());
+    assert!(
+        fixture
+            .store
+            .bump_presigned_refund(pool_id, order, late + 200)
+            .unwrap()
+            .is_none()
+    );
     fixture
         .store
         .record_refund_broadcast(pool_id, order, late + 200)
@@ -2128,14 +2233,19 @@ fn a_split_refund_goes_to_a_second_vote_and_then_binds_everyone_to_sign() {
     assert!(bumped.provider_signed && !bumped.complete);
     assert!(bumped.broadcast_at.is_none());
     let replacement: Transaction = deserialize(&bumped.raw_transaction).unwrap();
-    assert_eq!(replacement.input[0].previous_output, payout.input[0].previous_output);
+    assert_eq!(
+        replacement.input[0].previous_output,
+        payout.input[0].previous_output
+    );
     assert_eq!(replacement.output[0], payout.output[0]);
     // Not out yet: nothing more to replace until it is.
-    assert!(fixture
-        .store
-        .bump_presigned_refund(pool_id, order, late + 4_001)
-        .unwrap()
-        .is_none());
+    assert!(
+        fixture
+            .store
+            .bump_presigned_refund(pool_id, order, late + 4_001)
+            .unwrap()
+            .is_none()
+    );
     // A signature on the old transaction no longer counts.
     assert!(matches!(
         submit(1, sign_refund(1, signing.sighash)),
@@ -2148,15 +2258,23 @@ fn a_split_refund_goes_to_a_second_vote_and_then_binds_everyone_to_sign() {
     assert!(state.unwrap().complete);
     // The one it replaced confirms after all: that is the refund, and it is
     // what the payment is recorded against.
-    assert!(!fixture
+    assert!(
+        !fixture
+            .store
+            .restore_replaced_refund(pool_id, order, [5; 32], late + 4_100)
+            .unwrap()
+    );
+    assert!(
+        fixture
+            .store
+            .restore_replaced_refund(pool_id, order, done.txid, late + 4_100)
+            .unwrap()
+    );
+    let restored = fixture
         .store
-        .restore_replaced_refund(pool_id, order, [5; 32], late + 4_100)
-        .unwrap());
-    assert!(fixture
-        .store
-        .restore_replaced_refund(pool_id, order, done.txid, late + 4_100)
-        .unwrap());
-    let restored = fixture.store.refund_signing(pool_id, order).unwrap().unwrap();
+        .refund_signing(pool_id, order)
+        .unwrap()
+        .unwrap();
     assert_eq!(restored.txid, done.txid);
     assert_eq!(restored.miner_fee_sats, done.miner_fee_sats);
     assert!(restored.complete);
@@ -5282,10 +5400,7 @@ fn deliver_and_accept(
         terms::TermsV2,
     };
     let order = &intent.intent;
-    let block = store
-        .block(order.pool_id, block_sequence)
-        .unwrap()
-        .unwrap();
+    let block = store.block(order.pool_id, block_sequence).unwrap().unwrap();
     let terms = TermsV2 {
         chain_genesis_hash: order.chain_genesis_hash,
         order_id: order.order_id,
@@ -5537,7 +5652,9 @@ fn a_standby_finishes_the_orders_open_at_a_silent_service_with_its_own_key() {
         .collect();
     assert_eq!(held.len(), 3);
     let (mut request, script_pubkey) = request_for(10, &[1, 2, 3], 42);
-    request.outpoints.retain(|outpoint| !held.contains(outpoint));
+    request
+        .outpoints
+        .retain(|outpoint| !held.contains(outpoint));
     request.pool_id = PoolRegistrationV1::derive_pool_id(
         &CHAIN,
         &request.provider_key,
@@ -5590,10 +5707,7 @@ fn a_standby_finishes_the_orders_open_at_a_silent_service_with_its_own_key() {
     // The adopted pool keeps only the notes its open orders hold.
     let left = store.pool_notes(pool_id).unwrap().unwrap();
     assert_eq!(left.notes.len(), 3);
-    assert_eq!(
-        store.presigned_refunds(pool_id, [52; 32]).unwrap().len(),
-        3
-    );
+    assert_eq!(store.presigned_refunds(pool_id, [52; 32]).unwrap().len(), 3);
 
     // It takes no new orders and gets no new blocks here.
     let intent = fixture.intent(pool_id, PAYER, 60, 3_400);
@@ -5686,10 +5800,9 @@ fn a_standby_finishes_the_orders_open_at_a_silent_service_with_its_own_key() {
     ));
     let _ = std::fs::remove_file(&path2);
     let other = SqliteSequencerStore::open(&path2, key(STANDBY)).unwrap();
-    let mut stale = absl_adapters::sequencer::CarrySnapshot::from_json(
-        &serde_json::from_str(&text).unwrap(),
-    )
-    .unwrap();
+    let mut stale =
+        absl_adapters::sequencer::CarrySnapshot::from_json(&serde_json::from_str(&text).unwrap())
+            .unwrap();
     stale.head_hash = [9; 32];
     other.store_carry_snapshot(&stale, 2_600).unwrap();
     assert!(other.adopt_carried_orders(pool_id, 3_300).is_err());
@@ -5727,6 +5840,8 @@ fn a_block_counts_only_once_enough_key_holders_sign_it() {
                 signed_at: 2_030,
                 event_count: proposal.event_count,
                 event_hash: proposal.event_hash,
+                judging_count: proposal.judging_count,
+                judging_hash: proposal.judging_hash,
             },
             &secret(committee),
         )
@@ -5751,7 +5866,13 @@ fn a_block_counts_only_once_enough_key_holders_sign_it() {
         Err(SequencerStoreError::InvalidBlockSignature)
     ));
     // One key holder is not enough at stage one; the second stores it.
-    assert!(fixture.store.add_block_signature(&sign(1, hash)).unwrap().is_none());
+    assert!(
+        fixture
+            .store
+            .add_block_signature(&sign(1, hash))
+            .unwrap()
+            .is_none()
+    );
     let stored = fixture
         .store
         .add_block_signature(&sign(2, hash))
@@ -5801,32 +5922,40 @@ fn key_holders_pin_order_events_with_blocks_even_with_no_new_orders() {
         .store
         .submit_intent(&fixture.intent(pool_id, PAYER, 71, 2_000), 2_010)
         .unwrap();
-    let sign = |proposal: &absl_adapters::sequencer::BlockProposal,
-                committee: u8,
-                event_count: u64| {
-        SignedBlockSignatureV1::sign(
-            BlockSignatureV1 {
-                chain_genesis_hash: CHAIN,
-                pool_id,
-                block_sequence: proposal.block.block.sequence,
-                block_hash: proposal.block.block.block_hash().unwrap(),
-                committee_key: key(committee),
-                signed_at: 2_030,
-                event_count,
-                event_hash: proposal.event_hash,
-            },
-            &secret(committee),
-        )
-        .unwrap()
-    };
+    let sign =
+        |proposal: &absl_adapters::sequencer::BlockProposal, committee: u8, event_count: u64| {
+            SignedBlockSignatureV1::sign(
+                BlockSignatureV1 {
+                    chain_genesis_hash: CHAIN,
+                    pool_id,
+                    block_sequence: proposal.block.block.sequence,
+                    block_hash: proposal.block.block.block_hash().unwrap(),
+                    committee_key: key(committee),
+                    signed_at: 2_030,
+                    event_count,
+                    event_hash: proposal.event_hash,
+                    judging_count: proposal.judging_count,
+                    judging_hash: proposal.judging_hash,
+                },
+                &secret(committee),
+            )
+            .unwrap()
+        };
     let first = fixture
         .store
         .propose_block(pool_id, 2_020, 2_020, &secret(SEQUENCER))
         .unwrap()
         .unwrap();
     assert_eq!(first.event_count, 0);
-    fixture.store.add_block_signature(&sign(&first, 1, 0)).unwrap();
-    let block = fixture.store.add_block_signature(&sign(&first, 2, 0)).unwrap().unwrap();
+    fixture
+        .store
+        .add_block_signature(&sign(&first, 1, 0))
+        .unwrap();
+    let block = fixture
+        .store
+        .add_block_signature(&sign(&first, 2, 0))
+        .unwrap()
+        .unwrap();
     fixture.presign(pool_id, 71, 2_000);
     // Nothing waits and no event happened: no block.
     assert!(
@@ -5860,7 +5989,12 @@ fn key_holders_pin_order_events_with_blocks_even_with_no_new_orders() {
         .unwrap();
     let pinning = fixture
         .store
-        .propose_block(pool_id, appealed_at + 30, appealed_at + 30, &secret(SEQUENCER))
+        .propose_block(
+            pool_id,
+            appealed_at + 30,
+            appealed_at + 30,
+            &secret(SEQUENCER),
+        )
         .unwrap()
         .unwrap();
     assert!(pinning.block.block.entries.is_empty());
@@ -5870,7 +6004,10 @@ fn key_holders_pin_order_events_with_blocks_even_with_no_new_orders() {
         fixture.store.add_block_signature(&sign(&pinning, 1, 2)),
         Err(SequencerStoreError::InvalidBlockSignature)
     ));
-    fixture.store.add_block_signature(&sign(&pinning, 1, 1)).unwrap();
+    fixture
+        .store
+        .add_block_signature(&sign(&pinning, 1, 1))
+        .unwrap();
     assert!(
         fixture
             .store
@@ -5882,7 +6019,12 @@ fn key_holders_pin_order_events_with_blocks_even_with_no_new_orders() {
     assert!(
         fixture
             .store
-            .propose_block(pool_id, appealed_at + 100, appealed_at + 100, &secret(SEQUENCER))
+            .propose_block(
+                pool_id,
+                appealed_at + 100,
+                appealed_at + 100,
+                &secret(SEQUENCER)
+            )
             .unwrap()
             .is_none()
     );
