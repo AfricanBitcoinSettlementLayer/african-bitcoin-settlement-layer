@@ -1,21 +1,25 @@
-# ABSL Rust and Node.js Architecture and Security Work Order
+# ABSL security work order (gaps G1 to G8)
 
-**Status:** Agreed implementation direction and proposed security work order. This document records project decisions; it does not claim the open security gaps are already fixed.
+**Updated:** 27 December 2026. This page set the eight security gates in October 2026. The table below says where each stands now; the rest of the page is the original work order, kept as history. For a review today, start with the [audit pack](audit/README.md).
 
-## Current closure status
+## Where each gap stands
 
-| Gap | Status |
+| Gap | Now |
 |---|---|
-| G1 — authenticated order intents | Prototype implemented: wallet-signed short-lived intent, nonce replay protection, idempotent exact retry, and bounded per-wallet/per-pool queue admission. Since 2026-12-14 an intent is also refused unless its signing key holds a current, unsuspended `ABSL-PAYER/1` registration admitted by the sequencer. This makes abuse attributable and lets the operator suspend a payer; it does not make abuse costly. Since the same date one payer is limited to 25% of a pool's NetBase in queued and open orders, and a provider can block a payer from its own pool with a signed `ABSL-PBLOCK/1` record. No appeal bond is planned. Public network anti-abuse controls, admission criteria and a registrar other than the sequencer remain open. |
-| G2 — reservation release | Normal no-appeal release slice implemented with signed durable events and replay; dispute finality, unpaid expiry, and payment-evidence integration remain open |
-| G3 — bound fiat promise | Record and checks implemented 2026-12-14: `ABSL-OFFER/1` is provider-signed and payer-countersigned, binds amount, currency, rail, window and a salted recipient commitment to the intent, Terms and invoice binding; the wallet SDK verifies it and the provider flow refuses to sign `FIAT_PAID` without it. Since the same date the sequencer relays the offer privately over HTTP, records the payer's acceptance, and refuses `FIAT_PAID` without it. Still open: the rail registry, the rule for when the delivery window starts, and evidence rules for service deliveries. Not ratified. |
-| G4 — refund destination binding | Intent-to-Terms equality and refund-opening digest checks implemented; Rust workspace verification passes. Full refund transaction flow remains open |
-| G5 — dispute-to-Bitcoin path | Open |
-| G6 — collateral verification | Two-node Bitcoin Core verifier is connected to sequencer registration/admission through a shared SQLite verification and halt registry; mock-tested only. The recurring revalidation monitor is implemented in the sequencer daemon; running it against live Signet nodes remains open. |
-| G7 — service authentication and operations | Open |
-| G8 — Lightning invoice and settlement evidence | Open; interfaces exist, no production parser/backend is connected |
+| G1 — signed orders | Closed in the prototype: short-lived signed orders from registered payers, replay protection, limits per business and a provider's own block list. Who is one business is the registrar's word, and the registrar is the sequencer. |
+| G2 — release of reserved collateral | Closed: signed events, the 30-minute window, a silent-provider appeal, and the key holders pinning every event. |
+| G3 — the provider's fiat promise | Closed: `ABSL-OFFER/1`, signed by the provider, accepted by the payer before paying, and published rails with their proof. There is no shared registry of rail names. |
+| G4 — the refund address | Closed: committed in the order, checked through Terms and binding, and paid by refunds the provider signed in advance to it. |
+| G5 — decision to Bitcoin | Closed: a decision for refund leads to the refund signed in advance, completed by the key holders after a 144-block round. Key holders have no checking command for it yet (audit pack, section 8). |
+| G6 — collateral checked before it counts | Closed: two nodes, a monitor, pauses and halts, reorg handling, and `check-pool --node-rpc` for anyone. Run on Signet; nodes run by different people not yet. |
+| G7 — service security and operations | Mostly closed: TLS, request limits, signed requests, locked keys, backups, a watchdog, standbys and fault proofs. Scheduled off-machine backups are not built. |
+| G8 — Lightning | Open in part: the service reads invoices and checks the preimage; no Lightning node is connected. LNURL-pay with LUD-21 verify is next. |
 
-**Verification on 2026-10-16:** `cargo fmt --all -- --check` and `cargo test --offline --workspace` passed. The suite uses Rust code only; independent TypeScript verification does not exist yet.
+The independent TypeScript verifier this page asked for (section 1) exists in `clients/absl-verify-ts`. The Node.js integration layer it describes was not built: payers use the TypeScript payer SDK, which signs with the payer's own key.
+
+---
+
+## The original work order (October 2026)
 
 ## 1. Agreed Rust and Node.js split
 

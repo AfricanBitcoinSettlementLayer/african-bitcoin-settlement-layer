@@ -1,6 +1,6 @@
 # Payer Block v1, the per-payer limit and pool status (working draft)
 
-**Status:** working-draft record and rules implemented in Rust on 2026-12-14. Not ratified, not independently cross-implemented, not for real funds.
+**Status:** working-draft record and rules implemented in Rust on 2026-12-14. Not ratified, not for real funds.
 
 **Why it exists.** ABSL has no appeal bond: payers are registered businesses, and a bond would mean someone holds money. Abuse is limited in three other ways, all enforced by the sequencer when an order intent is submitted. A payer cannot hold more than a fixed share of one pool. A provider can refuse a payer in its own pool. And every pool's cover and track record are public.
 

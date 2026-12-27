@@ -65,6 +65,7 @@ payment, or prove collateral exists.
 - Define and ratify the canonical parameter-registry record and its `ABSL/PARAMSET/1/hash\0` vector; it must cover cap formulas and any active limits without duplicating the collateral-policy hash.
 - Confirm the timestamp convention and invoice parser's creation-time
   interpretation.
-- The existing Reserve/1 route uses a provider-local signed log for compatibility. The current target design is a shared sequencer that commits public per-pool blocks; that design is still a working draft and is not wired into the live order API. Optional provider-signed checkpoints in the legacy format are not independent witnesses.
-- Obtain a second implementation by a different author and compare all bytes
-  and digest outputs before freezing the format.
+- Terms are bound to an accepted order by `ABSL-INVOICE/1` in the shared sequencer's order path. The older Reserve/1 route of the provider-local log is off by default.
+- The payer SDK (`clients/absl-payer-ts`) reads Terms and checks their digest
+  from this page. A second implementation by a different author is still
+  needed before freezing the format.

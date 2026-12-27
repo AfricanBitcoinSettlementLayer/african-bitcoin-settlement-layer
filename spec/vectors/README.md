@@ -2,10 +2,10 @@
 
 Each vector directory stores valid and invalid JSON inputs plus expected canonical bytes, digests, signatures, state changes, and rejection codes. Never use placeholder label hashes as public keys; key fixtures must be valid secp256k1 points and test-only private keys must be clearly marked.
 
-Vectors marked `self-generated-draft` are reproducible from this repository's
-implementation, but are not independent conformance evidence. Do not claim
-interoperability until a separately written implementation reproduces the
-expected bytes, digests, and signatures.
+Every vector here is made by this repository's Rust code. The TypeScript
+packages in `clients/` reproduce `core-records-v1`, `judging-log-v1`,
+`judge-vote-v1` and `payer-v1`; they were written from the schemas by the same
+project, so they are a second reading, not outside conformance evidence.
 
 Each record family's `invalid-cases.json` lists rejection cases and expected
 stable error codes. Those cases must be implemented as executable conformance
@@ -29,3 +29,4 @@ fork summary is a deterministic reconciliation manifest, not a spend decision.
 - `judge-vote-v1/`: self-generated judge votes and the decision that commits to them.
 - `judging-log-v1/`: self-generated judging log for one case (draw, statement records, deadline, votes, decision) and the key-holder block signature that pins it.
 - `core-records-v1/`: self-generated pool registration, order, block, events, head, fault, handover, takeover, late-statement note and rails, linked as in one real order.
+- `payer-v1/`: everything a payer signs, checks or seals for one order: registration, order, relay pass, Terms, invoice binding, a real BOLT11 invoice, fiat offer and acceptance, appeal, sealed statement and its record, and a vote.

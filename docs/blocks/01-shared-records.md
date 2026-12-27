@@ -1,40 +1,31 @@
-# Block 1 — Shared records and rules
+# Block 1 — Shared records
 
-**Status: Core Rust record formats exist and have local tests. The formats are still drafts; independent implementations and complete interoperability checks remain.**
+**Status:** built and used in every Signet run. The formats are drafts: not ratified, not audited. [`STATUS.md`](../../STATUS.md) is the short answer for what is proven where.
 
-## What Block 1 is for
+## What it is for
 
-Before a wallet, provider, and ABSL service can work together, they need to agree on what an order means and how to recognize the same order. Block 1 defines the records they exchange: the order terms, who signed them, how much Bitcoin is involved, which pool the order belongs to, and how one record follows another.
+A payer, a provider, key holders, judges and a checker must all read an order the same way. Every record ABSL uses has fixed bytes, a 16-byte name such as `ABSL-SINTENT/1`, and a BIP340 Schnorr signature over a hash of those bytes under its own label, so a signature for one kind of record can never be passed off as another.
 
-Think of a paper form used by a customer and a shop. If one copy says 10,000 sats and another says 100,000 sats, the parties do not have the same deal. A canonical record is a carefully specified form: every field has a defined place and meaning, and the bytes are encoded the same way by every compatible program.
+## The records
 
-## The main records
+| Group | Records |
+|---|---|
+| Taking part | Provider admission (`ABSL-PROVIDER/1`), payer registration (`ABSL-PAYER/1`), a provider's block of one payer from its pools (`ABSL-PBLOCK/1`), a provider's payout rails (`ABSL-RAILS/1`) |
+| A pool | Pool registration (`ABSL-POOLREG/1`), a key holder's seat (`ABSL-SEAT/1`) |
+| An order | The payer's signed order (`ABSL-SINTENT/1`), the refund address commitment, the pool block that accepts it (`ABSL-POOLBLOCK/1`), the key holders' signatures on that block (`ABSL-BLOCKSIGN/1`) |
+| Paying | The private Terms (`ABSL-TERMS/2`), the provider's binding of them to the accepted order (`ABSL-INVOICE/1`), the fiat offer and the payer's acceptance (`ABSL-OFFER/1`), a short-lived pass to the private relay (`ABSL-RELAY/1`) |
+| After paying | The provider's "paid" report and the payer's appeal (`ABSL-OACTION/1`), each written into the record as an event (`ABSL-OEVENT/1`) |
+| Judging | Sealed statements and their public record (`ABSL-SEALED/1`, `ABSL-EVIDENCE/1`), a late-statement note (`ABSL-STMT-DELAY/1`), votes (`ABSL-JVOTE/1`), decisions (`ABSL-JDECISION/1`), the judging log (`ABSL-JLOG/1`) |
+| Keeping the sequencer honest | Signed heads (`ABSL-HEAD/1`), proof of two heads that cannot both be true (`ABSL-FAULT/1`), approval of a new sequencer key (`ABSL-HANDOVER/1`), confirmation of a standby taking over (`ABSL-TAKEOVER/1`) |
+| Keys | A key file locked by a passphrase (`ABSL-KEY/1`) |
 
-- **Terms:** identify an order, its exact sats amount, chain and provider-related identifiers, the Lightning payment hash and invoice times, and a commitment to the payer’s on-chain refund destination. The current Terms v2 encoding is fixed-width and 337 bytes. It is a draft format, not a ratified standard.
-- **Order intent:** a wallet-signed request names the pool, amount, nonce and expiry, and commits to the refund destination. It can be sent before the invoice exists.
-- **Payer registration:** one record for every payer, whether a wallet, an NGO, a betting company or another provider. The payer signs it to prove it controls its key, and a registrar signs it to admit the payer for a limited period. It has no field for the kind of business, so no service can treat payers differently. It does not prove the payer’s legal identity or honesty.
-- **Pool registration and pool block:** the registration identifies the provider’s pool and its collateral policy. A sequencer-signed block records the ordered decisions for requests in that pool.
-- **Invoice binding:** after an order is accepted, a provider-signed binding connects the private invoice terms to the accepted public ledger entry. The invoice itself should be delivered privately.
-- **Fiat offer:** the provider signs what it will deliver for one order: the local amount, currency, payment rail, delivery window and a salted commitment to the recipient. The payer countersigns before paying, and the provider cannot change the terms afterwards and reuse that acceptance. The offer is private. It proves a promise and its acceptance, not payment or delivery.
-- **Reservation and exposure records:** these describe when capacity is taken for an order, released, or restored, and link each entry to its predecessor.
-- **Receipts, checkpoints and fork records:** a payer receipt can attribute a payment claim to a wallet; a checkpoint summarizes a log head; fork evidence can show two inconsistent signed successors. A checkpoint is not an independent witness and cannot prove that no hidden branch exists.
-- **Refund commitment:** a salted commitment can bind an order to an on-chain refund script without publishing the script and salt in the public ledger.
-- **Dispute ballots and case events:** later blocks use signed records for votes and case steps, each tied to the same pool/order/case context.
+The byte format of each is in [`spec/schemas/`](../../spec/schemas/README.md).
 
-Signatures tell a verifier which key signed specific bytes and whether those bytes changed. They do not prove that collateral exists, that a Lightning payment settled, that fiat was delivered, or that the signer told the truth.
+## How it is checked
 
-## Example
+- **Test files.** [`spec/vectors/`](../../spec/vectors/README.md) holds records made by the Rust code from fixed test keys, linked into a whole order and a whole case. A Rust test fails if the code and the files differ.
+- **A second implementation.** A TypeScript checker and a payer SDK (`clients/`) were written from the schemas, not from the Rust. They read every record, and every record the payer SDK signs comes out byte for byte the same as the Rust's.
 
-Brian’s wallet wants to trade 10,000 sats with Provider A. It creates a signed intent naming Provider A’s pool, a unique request nonce, a short expiry, and a hidden commitment to Brian’s refund address. The intent is a request; it is not yet an accepted or insured order. If the ledger later accepts it, the signed pool block and invoice binding allow the wallet to check that the private invoice package belongs to that accepted order.
+## What a record cannot prove
 
-## What exists today
-
-The Rust protocol crate contains encoders, decoders, validation and signatures for Terms, reservations, intents, payer registrations, fiat offers, pool registration, pool blocks, invoice bindings, exposure/checkpoint/fork records, refund commitments, payer receipts, ballots and case-event envelopes. Local tests cover many encoding, signature, tamper and linking cases. A Rust wallet library can verify several bundles.
-
-## What remains open
-
-The formats are not yet a complete interoperable public standard. The schemas and invalid/valid vectors need completion and review; an independently written TypeScript verifier must reproduce the Rust accept/reject decisions and bytes; and differential fuzzing must check for disagreements. Some privacy, signing-authority and pool-successor rules still need to be frozen. A Rust-to-WASM build could help distribute Rust verification, but it would not count as an independent second implementation.
-
-## Boundary
-
-Block 1 makes records readable and tamper-evident. It does not itself reserve collateral, route an invoice, prove payment, decide a dispute, or make Bitcoin enforce a refund. Blocks 2–7 use these records to coordinate those actions.
+A signature shows who signed and that nothing changed. It does not show that collateral exists, that a Lightning payment settled, that local money was delivered, or that the signer told the truth. The other blocks supply those checks, as far as they can.

@@ -2,7 +2,7 @@
 
 **Status:** built and run on Signet, stages 1, 2 and 3. A prototype: not audited, not for real funds. [`STATUS.md`](../STATUS.md) is the short answer for what is proven where.
 
-Block 5 is how an appealed order is decided. Block 6 ([`ABSL_BLOCK6_CASE_SERVICE.md`](ABSL_BLOCK6_CASE_SERVICE.md)) is how the record of it is kept honest. A decision is not a Bitcoin spend: a refund is still the one the provider signed in advance, completed by the key holders.
+Block 5 is how an appealed order is decided. Block 6 ([An honest case record](ABSL_BLOCK6_CASE_SERVICE.md)) is how the record of it is kept honest. A decision is not a Bitcoin spend: a refund is still the one the provider signed in advance, completed by the key holders.
 
 ## Who judges
 

@@ -1,6 +1,9 @@
 # African Bitcoin Settlement Layer (ABSL)
 
 **Project overview — technical working draft**  
+
+> **Earlier overview, kept for history (27 December 2026).** It describes the design before the shared sequencer, the staged key holders and the notes were built, and some of it no longer holds: for example, a case now ends in a full refund or no refund. Start from [README.md](README.md) and [STATUS.md](STATUS.md) instead.
+
 **Project status:** Early-stage design and software prototype. Not audited. Not ready to protect real customer funds.
 
 ## 1. Purpose

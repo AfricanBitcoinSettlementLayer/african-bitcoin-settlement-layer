@@ -29,10 +29,10 @@
 - [`evidence-v1.md`](evidence-v1.md): a side's signed evidence record and its statement sealed to the drawn judges; the two clocks.
 - [`judging-log-v1.md`](judging-log-v1.md): a pool's judging log (draws, deadlines, filed statement records, votes, decisions), chained and pinned by the key holders.
 
-Schema proposals and normative schemas live here. Each must state version, canonical bytes, validation rules, signature domain, privacy class, and error behavior. An implementation proposal may be built for review, but it is not normative and must not be used for real funds until ratified and independently cross-implemented.
+Each page gives a record's version, its exact bytes, its checks and its signature label. All are working drafts: built and used by the prototype, not ratified, not audited.
 
-The pool registration, order intent, pool block, and invoice binding are working-draft records for the proposed shared-sequencer architecture. Their presence in code does not ratify them or mean they are wired into the live order API.
+The records of the order path are read by the TypeScript checker in `clients/absl-verify-ts`, and those a payer signs are reproduced byte for byte by the payer SDK in `clients/absl-payer-ts`. Both were written from these pages by the same project; an implementation by someone outside it would be stronger evidence.
 
-Current conformance fixtures are under [`../vectors/`](../vectors/). A locally
-generated fixture demonstrates only consistency with this codebase; it is not
-independent conformance evidence.
+`reservation-v1.md`, `payer-receipt-v1.md` and `exposure-checkpoint-fork-v1.md` describe older provider-local records that are not in the order path.
+
+Test files are under [`../vectors/`](../vectors/README.md).

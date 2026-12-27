@@ -1,6 +1,6 @@
 # Security policy
 
-ABSL is an unaudited prototype. It must not be used with real funds, on Bitcoin mainnet, or as a public service. The documentation already lists known gaps; see the [security work order](docs/ABSL_RUST_NODE_SECURITY_DECISIONS.md) and the [build plan](docs/ABSL_OPEN_LEDGER_BLOCK_PLAN.md).
+ABSL is an unaudited prototype. It must not be used with real funds, on Bitcoin mainnet, or as a public service. Known gaps are listed in [STATUS.md](STATUS.md) and in the [audit pack](docs/audit/README.md), which also says what to review first and what ABSL does not protect.
 
 ## Reporting a flaw
 
@@ -20,4 +20,4 @@ This is a small project without a dedicated security team, so there is no guaran
 
 - Gaps the documentation already describes as open or unimplemented.
 - The fixed private keys in tests and test vectors. They are public test data by design.
-- Missing authentication or TLS on the prototype services. These are known, and the services refuse to bind to a non-local address unless explicitly overridden.
+- Lightning, which is not connected yet.

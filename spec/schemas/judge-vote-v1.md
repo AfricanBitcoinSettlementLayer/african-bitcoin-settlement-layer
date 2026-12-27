@@ -1,6 +1,6 @@
 # Judge Vote v1 and Judging Decision v1 (working draft)
 
-**Status:** working-draft records implemented in Rust on 2026-12-15. Not ratified, not independently cross-implemented, not for real funds.
+**Status:** working-draft records implemented in Rust on 2026-12-15. Not ratified, not for real funds.
 
 **Why they exist.** The judging draw in `committee-stages-v1.md` names who must judge an appealed order. These two records are what the judges send back and what comes out: one signed vote per judge, and one signed decision when a majority of a round agrees.
 

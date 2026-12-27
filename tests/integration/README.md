@@ -1,3 +1,3 @@
-# Integration suite
+# Integration
 
-Run multiple local board processes with a provider, wallet verifier, fake Lightning backend, fake Bitcoin chain, and isolated test storage. Start with concurrency, crash recovery, equivocation, expiry, and mismatch scenarios. Signet tests are a separate profile.
+Empty for now. The service's integration tests are in `apps/absl-sequencerd/tests/` and `apps/abslctl/tests/`, and the end-to-end run against two Bitcoin Core nodes is [`docs/ABSL_SIGNET_LIVE_RUN.md`](../../docs/ABSL_SIGNET_LIVE_RUN.md).

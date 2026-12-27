@@ -1,3 +1,3 @@
 # Developer scripts
 
-Place reproducible vector generation and repository maintenance scripts here. Every generated vector must include its generator version and should be independently reproduced before protocol freeze.
+Empty for now. The test files in `spec/vectors/` are made by Rust examples: `crates/absl-protocol/examples/generate_*.rs` (for example `cargo run -p absl-protocol --example generate_core_records_vector`) and `cargo run -p absl-adapters --example generate_payer_vector`. For the newest files a test fails if a checked-in file and its generator differ.

@@ -1,6 +1,6 @@
 # Fee gauge v1 (working draft)
 
-**Status:** working-draft rule implemented in Rust on 2026-12-14. Not ratified, not for real funds. The reading has been tested against mock nodes only, never a live Bitcoin Core node.
+**Status:** working-draft rule, built and run on a private Signet (updated 27 December 2026). Not ratified, not for real funds.
 
 **Why it exists.** A refund is a Bitcoin transaction, and its miner fee is paid from the fee reserve `F_res`, a slice of the provider's own collateral set aside at pool registration. The payer's refund is never reduced by fees. Fees move, so a reserve that was enough yesterday may not be enough today. The gauge compares the reserve with what refunds would cost right now and stops a pool taking new orders when the reserve would fall short.
 
@@ -17,7 +17,7 @@ refunds per tx      = 500
 minimum payout txs  =   2          # disputes do not always become final in the same round
 ```
 
-The fixed part is an upper bound. A test builds every compiled leaf of the C, E and F collateral outputs and measures a spend with six 65-byte signatures; the largest is 314 vbytes. The test fails if a measured spend exceeds the model. 500 refunds take about 21,800 vbytes, inside the 100,000-vbyte standard transaction limit.
+The fixed part is an upper bound. A test measures a spend of the collateral's leaves with six 65-byte signatures; the largest is 314 vbytes. The test fails if a measured spend exceeds the model. 500 refunds take about 21,800 vbytes, inside the 100,000-vbyte standard transaction limit.
 
 ## 2. Requirement
 
@@ -64,4 +64,4 @@ It shows that, by this sequencer's count and its nodes' last reading, the regist
 - **The ceiling applies only once the gauge is running.** A pool is not yet refused at registration for having too small a reserve.
 - **`not_observed` admits orders.** A sequencer whose monitor has no configured pools never stores a reading, so the gauge never starts. A production profile should refuse instead.
 - The reading is not signed and is taken by the sequencer's own nodes.
-- The live `getblockstats` call is untested against a real node.
+- **The model dates from combined refunds.** Refunds are now paid one per order, from the order's own notes, which carry room for their own fee at 100 sat/vB. The gauge still sizes the reserve as if refunds were combined, up to 500 a transaction. Reconciling the gauge with per-order refunds is open.

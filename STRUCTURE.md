@@ -1,164 +1,70 @@
-# ABSL Codebase Structure v0.1
+# ABSL repository structure
+
+**Updated:** 27 December 2026.
 
 ## Design choices
 
-- **Rust workspace:** one versioned monorepo for shared protocol types and services.
-- **One source of protocol truth:** `crates/absl-protocol/` owns wire types, canonical bytes, signatures, and validation. Service crates must not reimplement these rules.
-- **Pure state machine:** `crates/absl-engine/` owns deterministic order transitions, reservations, capacity arithmetic, and fork records. It has no network or database code.
-- **Persistence adapter:** `crates/absl-adapters/src/storage.rs` provides the legacy provider-local ledger. `sequencer.rs` provides SQLite-backed pool queues and atomic shared-sequencer block commits on one host. Neither establishes replicated consensus across hosts.
-- **Other adapters at the edges:** Lightning, Bitcoin chain, and HTTP transport remain interfaces. The first implementation uses fake adapters; real integrations come after conformance behavior is stable.
-- **Selected target authority:** one shared sequencer commits public, per-pool reservation blocks for the first open-ledger prototype. Orders run through the sequencer's routes: intent, accepting block, private package relay, payer-accepted fiat offer, then `FIAT_PAID`. The provider-local `/v1/orders` route is legacy and disabled by default. `absl-boards` and `absl-boardd` remain legacy scaffolds and are not part of the selected single-sequencer design.
-- **Tests and vectors are part of the protocol:** canonical examples live under `spec/vectors/`; executable integration tests live under `tests/`.
+- **One source of protocol truth in Rust:** `crates/absl-protocol` owns every record's bytes, signatures and checks. Services do not re-encode records.
+- **Rules apart from the outside world:** `crates/absl-engine` has capacity, stages, draws and the refund amount, with no network or database code.
+- **The service at the edges:** SQLite, Bitcoin Core, TLS and HTTP live in `crates/absl-adapters` and `apps/`.
+- **One sequencer, checked by others:** a single sequencer orders the record; the pool's key holders sign each block, and anyone can replay it with `abslctl check-pool` or the TypeScript checker.
+- **A second reading of the specs:** the TypeScript packages in `clients/` are written from `spec/`, not from the Rust, and must reproduce `spec/vectors/` byte for byte.
 
 ## Directory tree
 
 ```text
-absl/
-├── Cargo.toml                         Rust workspace and shared lint policy
-├── README.md                          Project status and first implementation slice
-├── STRUCTURE.md                       This file: directory and module ownership
-├── .gitignore                         Local secrets, databases, logs, and build output
+.
+├── README.md, STATUS.md, CODEBASE.md, STRUCTURE.md   Start here; STATUS.md is the newest
+├── SECURITY.md, CONTRIBUTING.md, LICENSE
+├── ABSL_PROJECT_OVERVIEW_DRAFT.md                   Earlier overview, kept for history
 ├── crates/
-│   ├── absl-protocol/                 Canonical protocol types and cryptographic formats
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── terms.rs                ABSL-TERMS/2 parse, encode, validate, digest
-│   │       ├── keys.rs                 Key and signature types; curve-point validation
-│   │       ├── receipts.rs             Provider, payer, and settlement receipt schemas
-│   │       ├── exposure.rs             Reservation/checkpoint/fork wire records
-│   │       ├── pool_block.rs           Sequencer-signed public per-pool block record
-│   │       ├── pool_registration.rs    Sequencer-signed pool and collateral-set commitment
-│   │       ├── order_intent.rs          Invoice-independent wallet order request commitment
-│   │       ├── invoice_binding.rs      Provider signature binding private Terms to accepted block
-│   │       ├── fiat_offer.rs           Provider-signed, payer-accepted delivery promise for one order
-│   │       ├── payer_registration.rs   Single payer role: payer- and registrar-signed admission record
-│   │       ├── reservation_record.rs   Canonical provider-signed reservation receipt
-│   │       ├── refund.rs               On-chain refund commitment and opening
-│   │       ├── judge_vote.rs           Judge votes and the decision that commits to them
-│   │       ├── judging_log.rs          A pool's hash-chained judging log, pinned by its key holders
-│   │       ├── block_signature.rs      Key holders' signatures on each block, pinning events and judging
-│   │       ├── errors.rs               Stable protocol validation errors
-│   │       └── version.rs              Protocol and schema version identifiers
-│   ├── absl-engine/                   Pure deterministic business rules
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── capacity.rs             C, F_res, NetBase, full-principal coverage and caps
-│   │       ├── batch.rs                Deterministic per-pool queued-order admission
-│   │       ├── order.rs                Order states and legal transitions
-│   │       ├── reservation.rs          Atomic reserve, void, release, dispute accounting
-│   │       ├── committee.rs            Stages, key holders, judge draws and the key-holder rule
-│   │       ├── ruling.rs               A refund is the whole order, never part of it
-│   │       ├── fork.rs                 Conflicting branches and recovery inputs
-│   │       └── errors.rs               Stable state-machine errors
-│   ├── absl-adapters/                 Interfaces to external systems
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── lightning.rs            Invoice create/query/cancel/status contract
-│   │       ├── bitcoin.rs              Chain, UTXO, confirmation, and broadcast contract
-│   │       ├── bitcoin_core.rs          Loopback Bitcoin Core RPC, two-node verifier, and C/E/F spend observer
-│   │       ├── bitcoin_script.rs        Signet policy profile and compiled tapscript leaves
-│   │       ├── bitcoin_descriptor.rs    Deterministic C/E/F Taproot descriptors
-│   │       ├── bitcoin_tx.rs             F1 exact-sats payout builder and checker
-│   │       ├── sequencer.rs            SQLite pool registry/queue and atomic signed-block commits
-│   │       ├── sequencer/judging_log.rs The pool's judging log and what the key holders have pinned
-│   │       ├── backup.rs               Checked copy of the running service's database, and restore
-│   │       ├── storage.rs              SQLite ledger; signed receipt, reservation, event, and revision commit atomically
-│   │       └── clock.rs                Testable time and block-height sources
-│   ├── absl-boards/                   Legacy, inactive board/quorum scaffolding
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── validator.rs            Terms, cap, collateral, sequence validation
-│   │       ├── log.rs                  Append-only log and durable head locking
-│   │       ├── quorum.rs               Legacy quorum prototype; not part of the shared-sequencer prototype
-│   │       └── conflict.rs              Equivocation evidence and board fault records
-│   └── absl-api/                      Stable transport-independent request/response models and error mapping
-│       └── src/
-│           ├── lib.rs
-│           ├── requests.rs
-│           ├── responses.rs
-│           └── errors.rs
+│   ├── absl-protocol/src/     Every signed record (one file per record) and key files
+│   ├── absl-engine/src/       capacity.rs, committee.rs (stages, draws), ruling.rs, lifecycle.rs
+│   ├── absl-adapters/src/
+│   │   ├── sequencer.rs       The sequencer's ledger: pools, queue, blocks, events, judging, refunds
+│   │   ├── sequencer/         Carry, cosign, evidence, exit, faults, fee bumps, heads, judging log,
+│   │   │                      notes, payment proof, pool moves, rails, renewal, takeover, top-up
+│   │   ├── bitcoin_script.rs, bitcoin_descriptor.rs   The collateral's Taproot script
+│   │   ├── bitcoin_core.rs    Two Bitcoin Core nodes: checks, monitor, broadcast
+│   │   ├── bitcoin_tx.rs, note_refund.rs              Transactions over the pool's notes
+│   │   ├── bolt11.rs          Reads and checks Lightning invoices
+│   │   ├── backup.rs          Backup and restore of the running ledger
+│   │   └── transport.rs       One HTTP exchange, in the clear or over TLS
+│   ├── absl-api/, absl-boards/                       Older, not in the order path
 ├── apps/
-│   ├── absl-providerd/                Legacy provider API plus draft ABSL invoice-delivery gate
-│   │   ├── src/lib.rs                  Tested provider admission service library
-│   │   ├── src/order_service.rs        Terms validation, signed atomic reservation, response creation
-│   │   ├── src/http_api.rs              Legacy provider-local invoice/reservation endpoint; backend injected
-│   │   ├── src/open_ledger.rs           ABSL-side BOLT11 validation and private package gate; not routed yet
-│   │   └── src/main.rs                 Executable scaffold; real backend and operator config not wired
-│   ├── absl-sequencerd/                Single-host shared per-pool sequencer reference service
-│   │   └── src/main.rs                 60-second batch worker and signed-block HTTP API; prototype only
-│   ├── absl-boardd/                   Legacy scaffold; not an active independent validator
-│   │   └── src/main.rs
-│   └── abslctl/                       Operator, provider, key-holder and checker commands
-│       ├── src/main.rs                 Commands, including backup, restore and check-pool
-│       ├── src/check.rs                Replays a pool's public record; with a node, checks Bitcoin too
-│       ├── src/blocksign.rs            A key holder signs blocks
-│       ├── src/blockvotes.rs           ... and checks the judging log and votes judges sent it
-│       └── src/judgelist.rs            ... and checks each draw and judge list
+│   ├── absl-sequencerd/       The sequencer service, its routes, TLS and the standby
+│   ├── abslctl/               Operator, provider, key holder and checker commands
+│   ├── absl-providerd/, absl-boardd/                 Older, not in the order path
 ├── clients/
-│   └── absl-wallet-sdk/               Legacy receipt plus proposed pool-registration/block/intent/binding verifier
-│       └── src/lib.rs
-├── docs/
-│   ├── ABSL_BLOCK7_BITCOIN.md          Block 7 Script, collateral, and spend-monitor status
-│   └── ABSL_LOCAL_BITCOIN_CORE.md      Local Signet Bitcoin Core binary/RPC setup and limits
+│   ├── absl-verify-ts/        Second record checker (TypeScript)
+│   ├── absl-payer-ts/         Payer SDK (TypeScript)
+│   └── absl-wallet-sdk/       Rust checks a wallet runs before paying
 ├── spec/
-│   ├── schemas/                       Human-readable normative schemas and state diagrams
-│   └── vectors/
-│       ├── terms-v2/                  Valid/invalid canonical Terms examples
-│       ├── exposure-entry/            Reservation, void, release, checkpoint examples
-│       └── fork-resolution/            Conflicting-head and recovery fixtures
-├── tests/
-│   ├── conformance/                   Byte-level and state-machine conformance cases
-│   └── integration/                   Provider, wallet, Lightning/Bitcoin adapter and fork fixtures
-├── deploy/
-│   └── local/                         Local-only service topology; never production secrets
-├── scripts/                           Vector generation, formatting, and developer helpers
-└── docs/                              Developer guides, threat model, operator runbooks
-    ├── ABSL_CODEBASE_AS_BUILT.md       Inventory of implemented and missing functionality
-    └── ABSL_CURRENT_ARCHITECTURE.md    Current component and order-flow design
-
-`spec/ABSL_IMPLEMENTED_RULEBOOK.md` maps the rules enforced by this code snapshot and the protections that remain unimplemented.
+│   ├── ABSL_IMPLEMENTED_RULEBOOK.md                 Every rule the code enforces
+│   ├── schemas/               The byte format of each record
+│   └── vectors/               Test files every implementation must reproduce
+├── docs/
+│   ├── 01-what-is-absl.md, architecture-and-status.md, blocks/   Reader pages
+│   ├── audit/                 The audit pack
+│   ├── ABSL_SIGNET_LIVE_RUN.md, ABSL_LOCAL_BITCOIN_CORE.md        Running it on Signet
+│   ├── ABSL_SEQUENCER_REFERENCE.md                  The service's settings and routes
+│   └── ABSL_*.md              Engineering pages per block, and dated design notes
+├── tests/, deploy/, scripts/  Placeholders
 ```
-
-## Naming rules
-
-- Rust modules and files: `snake_case.rs`.
-- Rust crates and binaries: `absl-<role>` in Cargo and `absl_<role>` in Rust imports.
-- Protocol event names: stable uppercase identifiers such as `RESERVATION`, `EXPIRED_UNPAID`, and `FORK_RESOLUTION`.
-- JSON fields: `snake_case`; all signed payloads use canonical serialization defined by `absl-protocol`.
-- Test vectors: `<feature>_<case>_<expected-result>.json`, for example `terms_v2_valid_minimal.json` and `reservation_duplicate_sequence_reject.json`.
-- Secrets and live database files never go in source control. Example configurations contain placeholders only.
-
-## Dependency direction
-
-```text
-absl-protocol  <-  absl-engine  <-  absl-providerd
-       ^                 ^                ^
-       |                 |                |
-   absl-api       absl-adapters     absl-providerd
-       ^                 ^                ^
-       └──── wallet SDK
-```
-
-Protocol types do not depend on HTTP frameworks, databases, Lightning libraries, or Bitcoin RPC clients. Adapters translate external responses into protocol types; they do not decide protocol policy.
 
 ## What belongs where
 
 | Change | Put it in |
 |---|---|
-| Change a signed byte layout or Terms field | `absl-protocol` and matching schema/vector; bump the protocol version |
-| Change order transitions or capacity arithmetic | `absl-engine`, with deterministic conformance cases |
-| Change provider reservation/log signing | `absl-protocol`, provider service, wallet SDK, and fork conformance cases |
-| Add LND/BTCPay/other Lightning backend | `absl-adapters` implementation; preserve the common interface |
-| Add Bitcoin Core/Esplora chain source | `absl-adapters` implementation; chain data must be freshness-checked |
-| Change HTTP endpoint or payload | `absl-api` schema and API versioning |
-| Add provider lifecycle or orchestration | `absl-providerd` service layer, calling the engine and adapters |
-| Add wallet verification behavior | wallet SDK; reuse protocol verification, never duplicate encoding logic |
-| Add Nostr discovery | later optional adapter/app module; do not put it in core state transitions |
+| A record's bytes or checks | `absl-protocol`, its schema in `spec/schemas/`, its test file in `spec/vectors/`, and both TypeScript packages |
+| Capacity, stages, draws or the refund amount | `absl-engine` |
+| What the sequencer does over time | `absl-adapters/src/sequencer*` |
+| A route | `apps/absl-sequencerd/src/lib.rs` |
+| What a key holder, provider or checker checks or signs | `apps/abslctl/src/` |
+| A rule | The code, then `spec/ABSL_IMPLEMENTED_RULEBOOK.md`, then `STATUS.md` |
 
-## Test ownership
+## Rules for the repository
 
-- `spec/vectors/` is the cross-implementation source of canonical input/output examples.
-- `tests/conformance/` checks bytes, signatures, key validation, arithmetic, and every allowed/forbidden transition.
-- `tests/integration/` exercises provider/wallet flows and provider-fork fixtures with deterministic fake backends. Legacy board scaffolds are not part of the selected flow.
-- Signet tests are a separate profile. They use test funds, test keys, explicit chain IDs, and no production credentials.
-- A passing unit or Signet suite is not an audit and does not authorize mainnet funds.
+- No real keys, passphrases or databases in source control. Test keys are fixed and public by design.
+- Every finished piece updates `STATUS.md` the same day.
+- A passing test or Signet run is not an audit and does not allow real funds.

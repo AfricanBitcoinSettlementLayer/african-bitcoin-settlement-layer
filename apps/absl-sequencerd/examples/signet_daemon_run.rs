@@ -3233,15 +3233,22 @@ fn run() -> Step<()> {
         19,
         "Anyone can check the record: abslctl check-pool, with no key and no trust in the daemon",
     );
+    // The honest check saves every answer it read, so the record can be
+    // replayed later with no service, by any checker.
+    let record_file = work_dir.join(format!("absl-daemon-run-{started}-stage-{stage}-record.json"));
     let check_with = |key: &[u8; 32]| {
-        Command::new(&abslctl_binary)
+        let mut command = Command::new(&abslctl_binary);
+        command
             .args(["check-pool", "--pool", &pool_hex, "--sequencer-key"])
             .arg(hex(key))
             .arg("--kept-head")
             .arg(kept_head(1))
             .args(["--daemon", &bind, "--node-rpc", &node1_rpc, "--node-cookie"])
-            .arg(&cookie1)
-            .output()
+            .arg(&cookie1);
+        if *key == sequencer_key {
+            command.arg("--record").arg(&record_file);
+        }
+        command.output()
             .map_err(|error| format!("could not run {}: {error}", abslctl_binary.display()))
     };
     let checked = check_with(&sequencer_key)?;
@@ -3260,6 +3267,11 @@ fn run() -> Step<()> {
                 .contains("order events: the key holders pinned"),
         "the checker verifies the key holders' signatures on every block, and the order events they pinned",
     )?;
+    check(
+        record_file.is_file(),
+        "the check saved every answer it read, so the record can be replayed with no service",
+    )?;
+    println!("        record kept in {}", record_file.display());
     let said = String::from_utf8_lossy(&checked.stdout).into_owned();
     check(
         said.contains("judging log:")

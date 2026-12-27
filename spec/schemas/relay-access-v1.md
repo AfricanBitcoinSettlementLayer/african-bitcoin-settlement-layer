@@ -1,6 +1,6 @@
 # Relay Access v1 and the private order relay (working draft)
 
-**Status:** working-draft record and routes implemented in Rust. Not ratified, not independently cross-implemented, not for real funds.
+**Status:** working-draft record and routes implemented in Rust. Not ratified, not for real funds.
 
 **Why it exists.** The sequencer's public ledger carries only commitments. The records an order needs to proceed are private to its two parties: the signed intent, the invoice, the Terms, the invoice binding, and the fiat offer. The sequencer relays these between payer and provider and refuses a `FIAT_PAID` report until the payer's accepted offer is on record. This is the same path for every payer: a wallet, an NGO, a betting company, or another provider.
 

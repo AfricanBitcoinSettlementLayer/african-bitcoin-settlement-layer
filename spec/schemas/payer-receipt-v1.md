@@ -1,6 +1,6 @@
 # ABSL payer payment receipt v1 (draft)
 
-**Status:** implemented draft; not ratified or independently cross-implemented.
+**Status:** implemented draft; not ratified.
 
 This record is a wallet-signed claim that the payer says a specific invoice was
 paid. It is attribution and dispute evidence, not a Lightning settlement proof.

@@ -72,6 +72,7 @@ abslctl: operator commands for a running absl-sequencerd
   abslctl check-pool --pool <pool id> --sequencer-key <public key>
                      [--kept-head <file>] [--daemon <host:port>]
                      [--node-rpc 127.0.0.1:<port> --node-cookie <file>]
+                     [--record <new file>]
 
     Replays the pool's public record and checks it without trusting the
     service: every block, order event, vote and decision. Anyone can run it.
@@ -82,6 +83,9 @@ abslctl: operator commands for a running absl-sequencerd
     --kept-head      A signed head held outside the service, such as a key
                      holder's --state file. The record must contain it, or
                      the service is hiding entries or showing another record.
+    --record         After a passed check, save every answer it read to this
+                     new file, so the record can be replayed with no service,
+                     by this checker or another one.
 
   abslctl witness-head --pool <pool id> --sequencer-key <public key>
                        --state <file> [--daemon <host:port>]
@@ -456,6 +460,23 @@ impl Source for Service {
     }
 }
 
+/// A source that keeps every answer it passes on, so a checked record can be
+/// saved and replayed later by any checker, with no service running.
+struct Recording<'a> {
+    inner: &'a dyn Source,
+    answers: std::cell::RefCell<serde_json::Map<String, Value>>,
+}
+
+impl Source for Recording<'_> {
+    fn get(&self, path: &str) -> Result<(u16, Value), String> {
+        let (status, answer) = self.inner.get(path)?;
+        self.answers
+            .borrow_mut()
+            .insert(path.to_owned(), serde_json::json!([status, answer.clone()]));
+        Ok((status, answer))
+    }
+}
+
 /// A 32-byte value given as 64 hex characters after `name`.
 fn key_flag(arguments: &[String], name: &str) -> Result<[u8; 32], String> {
     flag(arguments, name)?
@@ -522,10 +543,17 @@ fn check_pool_command(arguments: &[String]) -> Result<(), String> {
             "--daemon",
             "--node-rpc",
             "--node-cookie",
+            "--record",
         ],
     )?;
     let pool_id = key_flag(arguments, "--pool")?;
     let sequencer_key = key_flag(arguments, "--sequencer-key")?;
+    let record_to = flag(arguments, "--record")?.map(std::path::PathBuf::from);
+    if let Some(path) = &record_to {
+        if path.exists() {
+            return Err(format!("{} already exists; --record never overwrites", path.display()));
+        }
+    }
     let kept: Vec<SignedLedgerHeadV1> = match flag(arguments, "--kept-head")? {
         Some(path) => vec![read_head(path)?],
         None => Vec::new(),
@@ -561,8 +589,13 @@ fn check_pool_command(arguments: &[String]) -> Result<(), String> {
             flag(arguments, "--node-rpc")?.unwrap_or_default()
         );
     }
+    let service = Service { daemon };
+    let recording = Recording {
+        inner: &service,
+        answers: std::cell::RefCell::default(),
+    };
     let report = abslctl::check::check_pool_on(
-        &Service { daemon },
+        &recording,
         pool_id,
         sequencer_key,
         &kept,
@@ -571,6 +604,21 @@ fn check_pool_command(arguments: &[String]) -> Result<(), String> {
     .map_err(|finding| format!("CHECK FAILED: {finding}"))?;
     print_report(&report);
     println!("CHECK PASSED: the record shown is sound.");
+    if let Some(path) = record_to {
+        let saved = serde_json::json!({
+            "pool_id": hex(&pool_id),
+            "sequencer_key": hex(&sequencer_key),
+            "responses": Value::Object(recording.answers.into_inner()),
+        });
+        let text = serde_json::to_string_pretty(&saved).map_err(|error| error.to_string())?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()))
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+        println!("Recorded every answer the check read in {}", path.display());
+    }
     Ok(())
 }
 

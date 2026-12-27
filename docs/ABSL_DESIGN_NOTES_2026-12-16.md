@@ -1,5 +1,7 @@
 # Design notes, 16 December 2026: payment proof, evidence, and protecting the provider
 
+> **Dated notes, kept as the record of a decision.** Everything decided here is built, except where an item says it is open. For how things are now, [`STATUS.md`](../STATUS.md) and [the rulebook](../spec/ABSL_IMPLEMENTED_RULEBOOK.md) are the current word.
+
 **Status:** agreed in discussion. Section 1 is built (16 December 2026). In section 2, the payment rails, the sealed statements and the two clocks are built (18 December 2026). Section 3 is designed and built (18 December 2026): the new lock, the notes and the refunds signed in advance. Each item says whether it is decided or still open.
 
 These notes cover three questions that the code does not answer today:
@@ -12,7 +14,7 @@ These notes cover three questions that the code does not answer today:
 
 **Decided.**
 
-- **Normal case: LNURL verify (LUD-21).** The payer's wallet asks the provider's LNURL for an invoice, pays it over Lightning, and reads the provider's verify link to see that it settled. This is the same pattern ChapSmart uses. When the provider's own link says "settled", that is the provider admitting it was paid, and its delivery clock starts.
+- **Normal case: LNURL verify (LUD-21).** The payer's wallet asks the provider's LNURL for an invoice, pays it over Lightning, and reads the provider's verify link to see that it settled. This is the common LNURL pattern Lightning services already use. When the provider's own link says "settled", that is the provider admitting it was paid, and its delivery clock starts.
 - **Disputed case: the preimage.** The verify link is run by the provider, so "not settled" cannot be taken on its word. Every Lightning invoice carries a payment hash, and only the provider knows the secret (the preimage) that matches it. The secret leaves the provider only when it takes the payment, and the payer's wallet receives it. In a dispute the payer shows the preimage; anyone can hash it and compare it with the payment hash of the order's invoice. A match proves the provider was paid, with nobody's word needed.
 
 **Built 2026-12-16.** The service now reads the invoice itself (`crates/absl-adapters/src/bolt11.rs`): the bech32 checksum, the payment hash, amount, times, and the node recovered from the invoice's signature. A provider's package is refused unless its invoice is a correctly signed Signet invoice that says what the signed Terms say. Anyone can hand in an order's preimage at `POST /v1/pools/{pool_id}/orders/{order_id}/payment-proof`; it is accepted only if it hashes to the order's payment hash, and it is then public at the same address. The decoder is tested against example invoices from the BOLT11 specification.

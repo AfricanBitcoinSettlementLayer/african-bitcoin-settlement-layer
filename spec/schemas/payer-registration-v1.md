@@ -1,6 +1,6 @@
 # Payer Registration v1 (working draft)
 
-**Status:** working-draft record implemented in Rust. Not ratified, not independently cross-implemented, not for real funds.
+**Status:** working-draft record implemented in Rust. Not ratified, not for real funds.
 
 **What a payer is.** Any business that sends sats to a provider and asks it to deliver local money or a service: a Bitcoin wallet, an NGO, a betting company, a remittance or payroll platform, an exchange, a merchant processor, or another provider. Ordinary users reach ABSL through one of these, never directly.
 

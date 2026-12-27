@@ -1,12 +1,10 @@
 # Local Bitcoin Core for ABSL Signet development
 
-This note describes the local Bitcoin Core RPC used by the Block 7 verifier and spend monitor. It is a development setup only. Do not copy Bitcoin Core binaries, wallet files, RPC cookies, or chain data into the ABSL repository.
+**Updated:** 27 December 2026. How the service reaches its two Bitcoin Core nodes. For the private Signet the end-to-end run uses, see [`ABSL_SIGNET_LIVE_RUN.md`](ABSL_SIGNET_LIVE_RUN.md). It is a development setup only. Do not copy Bitcoin Core binaries, wallet files, RPC cookies, or chain data into the ABSL repository.
 
-## What is installed
+## What is used
 
-For this development machine, the official Bitcoin Core 31.1 macOS arm64 archive was checksum- and signature-verified before extraction. The binaries and Signet chain data are outside the repository under the user's local data directories. The Signet daemon was started with `txospenderindex=1`; the local CLI confirmed that `gettxspendingprevout` is available.
-
-The node has 22,276 Signet headers and is still downloading blocks. At the last check it was at block 0, so it has not yet been used to verify real collateral or a real spend. Let initial block download finish before treating chain queries as useful integration evidence.
+Bitcoin Core 31.0 or newer, for `txospenderindex` and `gettxspendingprevout`. The Signet runs so far used two Bitcoin Core 32.1 nodes on a private Signet on one machine. Verify any download against the signed checksums for its release.
 
 ## Run a local Signet node
 
@@ -46,12 +44,12 @@ ABSL_BITCOIN_SECONDARY_OPERATOR_ID_HEX=<different 32-byte operator identifier>
 
 The second address must reach a separately operated Bitcoin Core node, normally over a secured tunnel. Running two local data directories or assigning two operator labels to one node does not create independent verification. The RPC client refuses non-loopback sockets; use a tunnel to make a remote node appear on loopback.
 
-Both nodes must have the same Signet chain tip, the expected Signet genesis, and a synced spender index. If either node cannot answer, the nodes disagree, or a spend is detected, the pool is halted and admissions fail closed. A confirmed transaction with an output matching a known C/E/F script is only a successor candidate. ABSL still needs exact templates, script-path/witness checking, a signed successor-registration flow, and independent validation before it can resume that pool automatically.
+Both nodes must have the same Signet chain tip, the expected Signet genesis, and a synced spender index. A check that could not finish (a node did not answer, or the nodes briefly disagreed) pauses the pool until the next clean check. A finding, such as collateral spent by something else or the wrong script or amount, halts it. Collateral the service itself spent (a refund, top-up, renewal, release or move) is followed to its successor pool.
 
 ## Relevant implementation
 
-- `crates/absl-adapters/src/bitcoin_core.rs`: loopback RPC client, two-node verifier, and C/E/F spend observer.
+- `crates/absl-adapters/src/bitcoin_core.rs`: loopback RPC client, two-node verifier, spend monitor and broadcast.
 - `crates/absl-adapters/src/bitcoin.rs`: shared SQLite outpoint registry, persistent pool halts, and spend-observation records.
-- `apps/absl-sequencerd/src/main.rs`: startup and periodic collateral monitor.
+- `apps/absl-sequencerd/src/lib.rs`: the startup check, the Bitcoin timer, reorg handling and fee bumps.
 
 Core's RPC documentation: [gettxspendingprevout](https://bitcoincore.org/en/doc/31.0.0/rpc/blockchain/gettxspendingprevout/).

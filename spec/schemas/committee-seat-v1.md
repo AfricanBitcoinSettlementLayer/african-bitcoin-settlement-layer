@@ -1,6 +1,6 @@
 # Provider Admission v1 and Committee Seat v1 (working draft)
 
-**Status:** working-draft records implemented in Rust on 2026-12-15. Not ratified, not independently cross-implemented, not for real funds.
+**Status:** working-draft records implemented in Rust on 2026-12-15. Not ratified, not for real funds.
 
 **Why they exist.** The committee rules in `committee-stages-v1.md` speak about operators: one seat per operator, none for the pool's own provider, a limit on wallet seats, a minimum number of providers in the network. A collateral script only lists keys. These two records connect the keys to operators so the sequencer can check the rules before a pool opens.
 

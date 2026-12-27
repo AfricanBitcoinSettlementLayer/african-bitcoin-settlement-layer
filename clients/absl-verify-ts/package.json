@@ -1,0 +1,28 @@
+{
+  "name": "absl-verify",
+  "version": "0.1.0",
+  "description": "A second implementation of the ABSL record formats: decodes and verifies every signed record, the judging log, and replays a pool's public record. Signet prototype; not audited.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "src/index.ts",
+  "bin": {
+    "absl-verify": "src/cli.ts"
+  },
+  "engines": {
+    "node": ">=22.6"
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types --no-warnings --test test/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "check-pool": "node --experimental-strip-types --no-warnings src/cli.ts check-pool",
+    "record": "node --experimental-strip-types --no-warnings src/cli.ts record"
+  },
+  "dependencies": {
+    "@noble/curves": "^1.9.0",
+    "@noble/hashes": "^1.8.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}

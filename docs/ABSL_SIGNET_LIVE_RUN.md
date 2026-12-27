@@ -1,23 +1,25 @@
-# Live run on a private Signet
+# Running ABSL on a private Signet
 
-`crates/absl-adapters/examples/signet_live_run.rs` takes one order the whole
-way against two real Bitcoin Core nodes: a stage-one pool of exactly
-1,000,000 sats is funded and registered, a payer opens an order, the provider
-stays silent, the payer appeals, the three key holders rule for a refund, two
-of them sign, the refund transaction is broadcast and confirmed six blocks
-deep, the order is closed, and the leftover collateral is registered as the
-successor pool.
+**Updated:** 27 December 2026.
+
+`apps/absl-sequencerd/examples/signet_daemon_run.rs` runs ABSL end to end against two real Bitcoin Core nodes, with the real service and the real `abslctl` commands. It acts only as the payers, the provider, the key holders, the judges and the standby would, over HTTP. The service's own timers make the blocks, draw the judges, run the refund round, put the refund out on Bitcoin and close the order.
+
+In one run, at stage 1 (three key holders) or stage 3 (nine key holders):
+
+- a pool is funded, checked on both nodes and registered while the service runs;
+- an order is accepted in a block the key holders sign, its refund is signed in advance, its invoice and offer go through the private relay, and the payer proves payment with the preimage;
+- the provider reports the fiat paid, the payer appeals through a key holder, both sides file sealed statements, the judges vote, and the refund is paid on Bitcoin after its 144-block round;
+- the short pool takes a second order and is topped up, its notes are renewed, and a reorg and a stuck transaction are handled;
+- the record is checked with `abslctl check-pool`, with and without its own Bitcoin node, and saved (`--record`) so it can be replayed;
+- a backup and restore are taken while the service runs;
+- a sequencer caught signing two heads is frozen and its pools handed to a new key; a silent sequencer's pools are carried on by its standby;
+- a provider leaves, and a pool moves to new key holders.
 
 ## What is real and what is not
 
-Real: every Bitcoin fact. The collateral is a real Taproot output, the refund
-is a real transaction that the nodes validate and mine, and both nodes must
-agree on every reading.
+Real: every Bitcoin fact. Every collateral output, refund, top-up, renewal, release and move is a real transaction that both nodes check and mine, and both nodes must agree on every reading. The service, its timers, TLS and the key holders' commands are the real programs.
 
-Simulated: the clock and the people. The rules make a payer wait 45 minutes
-before appealing, so the run passes later timestamps instead of sleeping. One
-program holds every key. The run calls the sequencer store directly; it does
-not start `absl-sequencerd` or use its HTTP routes.
+Not real: the people and Lightning. One program holds every key. The run plays the provider's Lightning node: it makes a real BOLT11 invoice and hands the payer the preimage. Both nodes run on one machine, so the run says nothing about independent operators.
 
 ## Set up two nodes
 
@@ -65,6 +67,18 @@ Signet blocks need real proof of work, so mining takes a second or two per
 block and `generatetoaddress` needs the large last argument (its try limit).
 
 ## Run
+
+```
+cargo build --release -p absl-sequencerd -p abslctl
+cargo run --release -p absl-sequencerd --example signet_daemon_run                    # stage 1
+ABSL_LIVE_STAGE=3 cargo run --release -p absl-sequencerd --example signet_daemon_run  # stage 3
+```
+
+Run one stage at a time: both use the same two nodes. Each run ends with `DAEMON RUN PASSED: every step held.` or with the step that failed, uses new keys and a new ledger beside the node directories, and prints `record kept in <file>`: the saved pool record.
+
+## How the run grew
+
+The sections below are the run's history, oldest first. The earliest, store-level run is still in the repository:
 
 ```
 cargo run --release -p absl-adapters --example signet_live_run
@@ -142,11 +156,14 @@ mock-node tests, whose chain never moved:
 One pass does not prove the third is gone, since it depends on when a block
 lands; the run can be repeated.
 
-## Not covered
+## Not covered (at the time of the first daemon run)
 
 Outside judges (stages two and three), a second vote, combined refunds, a
-top-up, fee bumping, a reorganization, a silent provider (the 46-minute path
-has only run with a simulated clock), and independently run nodes.
+top-up, fee bumping, a reorganization, a silent provider, and independently
+run nodes. Outside judges, a top-up, stuck transactions and a reorg have since
+been added to the run. Refunds are now paid one after another, not combined.
+A second vote and a silent provider are covered by tests only; nodes run by
+different people, and Lightning, are not covered.
 
 ## Signed heads in the run
 

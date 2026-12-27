@@ -1,14 +1,19 @@
 # ABSL Shared Sequencer Reference Prototype
 
-**Status:** runnable local reference for Block 3, not an audited or production service. It demonstrates durable per-pool queues, 60-second batch boundaries, full-sats admission, sequencer-signed blocks, and public block retrieval. It does not independently verify Bitcoin collateral or provide replicated consensus.
+**Updated:** 27 December 2026. **Status:** the prototype service, run end to end on a private Signet. Not audited, not for real funds. [`STATUS.md`](../STATUS.md) says what is proven where.
 
 ## What it does
 
-`absl-sequencerd` accepts a canonical `OrderIntentV1`, assigns the next queue sequence in a SQLite `BEGIN IMMEDIATE` transaction, and reports `queued` with `insured: false`. At the next UTC minute boundary, one worker takes up to 10,000 queued requests for each registered pool in ascending queue order. It applies the existing full-principal capacity engine, signs one `ABSL-POOLBLOCK/1` record, and atomically stores the signed block, updates the pool head, and marks the queue rows committed. An empty pool queue produces no empty block.
+`absl-sequencerd` keeps one ledger per pool in a SQLite database on one host. It:
 
-Two orders in one batch cannot spend the same remaining capacity: the first accepted amount is added before the next request is evaluated. The service never partially accepts an order. A wallet should treat an order as insured only after fetching and verifying a signed block that contains that order with `Accepted`.
+- queues payers' signed orders (`ABSL-SINTENT/1`) from registered payers, and once a minute signs a block that accepts or refuses each one against the pool's collateral, never in part. For a pool with key holders, the block counts only when enough of them have signed it (`ABSL-BLOCKSIGN/1`);
+- relays the private order package between payer and provider, reads the invoice itself and records the payer's acceptance of the offer;
+- writes the provider's "paid" reports and the payers' appeals into the pool's event chain, and runs the 30-minute appeal window;
+- runs judging: the judge lists, draws, sealed statements, votes, decisions and the judging log;
+- watches the collateral on two Bitcoin Core nodes, and puts out refunds, top-ups, renewals, releases and moves when the provider and the key holders have signed them;
+- signs heads for the key holders to countersign, freezes itself on a proven fault, and hands a pool to a standby or a new key when the key holders say so.
 
-The database is one shared SQLite file on one sequencer host. SQLite serializes concurrent local/process writers; it does not replicate the service or establish consensus among multiple sequencers. Running multiple hosts with separate databases is unsafe and outside this prototype.
+A wallet should treat an order as backed only once it has checked a signed block that accepts it. One host and one database: the service does not replicate itself; standbys copy the public record and take over when it is silent.
 
 ## Start locally
 
@@ -23,9 +28,9 @@ export ABSL_SEQUENCER_BIND="127.0.0.1:8090"
 cargo run --offline -p absl-sequencerd
 ```
 
-The daemon binds to loopback by default. A non-loopback bind requires `ABSL_SEQUENCER_ALLOW_REMOTE=1` and TLS: `ABSL_TLS_CERT_FILE` and `ABSL_TLS_KEY_FILE` (PEM). With them set the daemon answers only over TLS. Clients name it `https://host:port` (in `--daemon`, a standby file's `active`, a pool entry's `standbys`) and trust the certificate in `ABSL_TLS_CA_FILE`, or the public roots when that is not set. `ABSL_RATE_LIMIT_PER_MINUTE` (600; 0 for none) limits each client address's POST requests; bodies over one MiB are refused. It is still a prototype: no backups, and not for real funds.
+The daemon binds to loopback by default. A non-loopback bind requires `ABSL_SEQUENCER_ALLOW_REMOTE=1` and TLS: `ABSL_TLS_CERT_FILE` and `ABSL_TLS_KEY_FILE` (PEM). With them set the daemon answers only over TLS. Clients name it `https://host:port` (in `--daemon`, a standby file's `active`, a pool entry's `standbys`) and trust the certificate in `ABSL_TLS_CA_FILE`, or the public roots when that is not set. `ABSL_RATE_LIMIT_PER_MINUTE` (600; 0 for none) limits each client address's POST requests; bodies over one MiB are refused. Backups are taken with `abslctl backup` while it runs. It is still a prototype, not for real funds.
 
-Pool registration is imported as a sequencer-signed `SignedPoolRegistrationV1` record. The operator must only produce that record after an external collateral verifier has checked the outpoints and Script policy. The verifier, registration-signing workflow, and secure operator API are not implemented here. Without a valid registration, the daemon rejects intents for that pool.
+A pool is opened with `abslctl register-pool` while the service runs: the request is signed with the sequencer key, and the service checks the seats and the collateral on both nodes before it signs the registration. Without a registration, it refuses orders for that pool.
 
 ## HTTP surface
 

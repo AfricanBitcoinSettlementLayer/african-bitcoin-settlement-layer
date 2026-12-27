@@ -1,6 +1,6 @@
 # Committee stages v1 (working draft)
 
-**Status:** working-draft rules agreed on 2026-12-15 and partly implemented in Rust the same day. Not ratified, not independently reviewed, not for real funds. Signet only.
+**Status:** working-draft rules agreed on 2026-12-15, built and run on a private Signet (updated 27 December 2026). Not ratified, not independently reviewed, not for real funds.
 
 **Why it exists.** A full committee is nine outside key holders, which needs ten providers. ABSL will start with far fewer. Instead of waiting, a pool's committee grows in three fixed stages, and a smaller committee is paid for with a smaller pool. The ladder is fixed in the rules: nobody raises a limit by hand, and a pool climbs only when its collateral moves to an output with the larger key set.
 
@@ -28,13 +28,11 @@ Three, five and nine are the only valid committee sizes. Each provider has its o
 
 ## 3. Collateral script
 
-The C, E and F collateral outputs keep the same leaves at every stage. Only the committee part changes: `multi_a(2, 3 keys)`, `multi_a(4, 5 keys)` or `multi_a(6, 9 keys)`. Different stages therefore have different addresses, and collateral at one stage's address cannot be presented as another stage's pool.
+The collateral output keeps the same leaves at every stage (the earlier exit states E and F were removed on 20 December 2026). Only the committee part changes: `multi_a(2, 3 keys)`, `multi_a(4, 5 keys)` or `multi_a(6, 9 keys)`. Different stages therefore have different addresses, and collateral at one stage's address cannot be presented as another stage's pool.
 
 ## 4. Moving up a stage
 
-A pool moves up only by spending its collateral to the next stage's output. The top-up to the new size and the change of keys happen in that same transaction. The sequencer's stage for a pool is whatever its collateral verifier last confirmed on Bitcoin.
-
-The stage-up transaction has a fixed shape. Input 0 is the old collateral; the provider's top-up inputs follow in outpoint order. Output 0 is the new committee's collateral at the target stage's size; output 1, if present, is the provider's change. The fee comes out of the top-up. The builder and the checker refuse a target that is not a later stage, a size outside the target stage's limits, and any new size below what is already locked.
+A pool moves up a stage, or to new key holders, only by leaving: the provider asks to leave, payers have the same three-week window, and nothing may be open. Then every note moves, with coins of the provider's own, to twenty full notes under the new key holders' script in one transaction, signed by the provider and the old key holders. Six blocks deep, the old pool is closed and the new notes are registered as a new pool with the new seats, linked to the old one (`moved_from_pool_id`, `moved_to_pool_id`). A pool never moves down a stage.
 
 ## 5. Judging
 
@@ -60,23 +58,7 @@ If the key holders themselves do not answer, there is nobody further to ask, and
 
 ## 6. What is implemented
 
-| Rule | State |
-|---|---|
-| The ladder, collateral limits, network size, seat composition, judging chain and duty hold as pure rules | Implemented and tested in `absl-engine` (`committee.rs`) |
-| Collateral scripts and descriptors for 3, 5 and 9 key holders | Implemented and tested |
-| An active pool is refused unless its verified collateral fits its stage | Implemented in the two-node collateral verifier; mock nodes only |
-| The stage is published on `GET /v1/pools/{pool_id}/status` | Implemented |
-| Provider admission and network size | Implemented: signed `ABSL-PROVIDER/1` records, `POST /v1/providers`, and a count checked when a pool opens. See `committee-seat-v1.md` |
-| Seat composition enforced when a pool opens | Implemented: signed `ABSL-SEAT/1` records, checked before registration by every path; the daemon reads them from the pool file. Checked at opening only |
-| Outside-judge draw (3 or 5), 12-hour rounds, redraw, fallback and missed-draw counting | Implemented in the sequencer store with a daemon tick; public at `GET /v1/pools/{pool_id}/orders/{order_id}/judging`. Mock nodes only |
-| Hold on new orders after 3 missed draws | Implemented at intent admission |
-| Judges' votes and the decision | Implemented: signed `ABSL-JVOTE/1` votes at `POST /v1/pools/{pool_id}/orders/{order_id}/judging/votes`, a majority count, and a sequencer-signed `ABSL-JDECISION/1` published with its votes |
-| Hold on a key holder that ignores a case | Implemented: its own pools refuse new orders until it votes or the case is decided; shown as `held_for_judging` on the pool status |
-| Acting on a decision | Implemented: no refund closes the order with a signed release; a refund is built as a real transaction from the collateral, signed by the key holders and assembled. A split refund ruling goes to a second vote and then binds. See `refund-payout-v1.md` |
-| Broadcasting the refund and seeing it confirm | Implemented: the daemon sends the finished transaction to both nodes once, and closes the order when both show it six blocks deep. Node doubles only; no real node |
-| The pool after a refund | Implemented: the leftover collateral is registered as a successor pool with the same committee; orders already open stay backed by it. At stages 1 and 2 it takes no new orders until a top-up restores the fixed size. See `pool-succession-v1.md` |
-| Signing the top-up | Not built. The top-up transaction has a builder and checker; the provider's and committee's signatures are collected by hand |
-| The stage-up transaction (top-up plus new keys) | Builder and checker implemented and tested. No signer or broadcaster; registering the new output as the pool is a manual step |
+Everything in this document is built and has run on a private Signet, at stages 1, 2 and 3 (updated 27 December 2026): the ladder and its limits, provider admission and network size, seats checked before a pool opens, the scripts for 3, 5 and 9 key holders, outside-judge draws with one chance per business, redraws and the key-holder fallback, holds on payers and key holders that skip, decisions, refunds paid on Bitcoin, successor pools, top-ups, and moves to new key holders. Not ratified, not audited, not for real funds. [`STATUS.md`](../../STATUS.md) says what is proven where.
 
 ## What it proves and what it does not
 

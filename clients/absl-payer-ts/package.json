@@ -1,0 +1,25 @@
+{
+  "name": "absl-payer",
+  "version": "0.1.0",
+  "description": "Payer SDK for ABSL: sign, check and seal everything a payer's wallet handles for an order",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "src/index.ts",
+  "engines": {
+    "node": ">=22.6"
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types --no-warnings --test test/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@noble/ciphers": "^1.3.0",
+    "@noble/curves": "^1.9.8",
+    "@noble/hashes": "^1.8.0",
+    "absl-verify": "file:../absl-verify-ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.0"
+  }
+}

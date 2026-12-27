@@ -1,3 +1,3 @@
-# Local development topology
+# Local deployment
 
-This folder is for local-only configuration of one provider node, its SQLite reservation log, fake Lightning and Bitcoin adapters, and test databases. Optional provider-signed checkpoints may be exported for local inspection; they do not gate payment and are not independent witnesses. Do not place real credentials, production keys, or mainnet endpoints here.
+Empty for now. To run the service locally, follow [`docs/ABSL_SEQUENCER_REFERENCE.md`](../../docs/ABSL_SEQUENCER_REFERENCE.md); for the full Signet setup with two Bitcoin Core nodes, [`docs/ABSL_SIGNET_LIVE_RUN.md`](../../docs/ABSL_SIGNET_LIVE_RUN.md). Do not put real keys, passphrases, cookies or mainnet endpoints here.

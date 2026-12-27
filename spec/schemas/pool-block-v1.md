@@ -1,6 +1,6 @@
 # ABSL Pool Block v1 (working draft)
 
-**Status:** Prototype encoding. The record layout is implemented in Rust but is not ratified, independently implemented, or production audited.
+**Status:** prototype encoding, implemented in Rust and read by the TypeScript checker. Not ratified or audited.
 
 ## Purpose and trust model
 

@@ -1,6 +1,6 @@
 # Fiat Offer v1 (working draft)
 
-**Status:** working-draft record implemented in Rust. Not ratified, not independently cross-implemented, not for real funds.
+**Status:** working-draft record implemented in Rust. Not ratified, not for real funds.
 
 **Why it exists.** Terms v2 binds the sats, the invoice, and the refund commitment. It does not say what the provider promised to deliver. Without that, a dispute panel has no signed record to judge "the right amount, to the right recipient, in time" (security gap G3). The fiat offer is that record.
 

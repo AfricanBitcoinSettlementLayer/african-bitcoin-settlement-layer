@@ -1,6 +1,6 @@
 # Pool succession: the collateral after a refund or a top-up (working draft)
 
-**Status:** implemented in Rust on 2026-12-16 against node doubles. Not ratified, not independently reviewed, never run against a real node, not for real funds.
+**Status:** built and run on a private Signet (updated 27 December 2026). Not ratified, not independently reviewed, not for real funds.
 
 **Why it exists.** A pool's ID commits to the Bitcoin output that holds its collateral. When a refund is paid, that output is spent and what is left sits in a new output. The old pool can no longer back new orders, and the collateral needs a registration again. This document says how the leftover becomes the pool, and how a short pool is topped back up.
 
@@ -45,14 +45,14 @@ The periodic recheck does not apply the stage minimum: the amount in a fixed out
 
 A top-up is the provider's choice, at any time, to get its full order limit back. At stages 1 and 2 it always restores the stage's exact size.
 
-Input 0 is the pool's collateral; the provider's inputs follow. Output 0 is the collateral under the **same** committee script at the stage's required size; output 1, if present, is the provider's change. The fee comes from the provider's inputs. `build_top_up_transaction_v1` and `check_top_up_transaction_v1` refuse a top-up that adds nothing, changes the committee, or misses the stage's size.
+Since the pool is held as twenty notes, a top-up spends the smallest free note below full value (input 0) and the provider's own outputs, and makes that note full again plus one full note for each the pool is short of twenty, under the **same** script ([`note-refunds-v1.md`](note-refunds-v1.md)); the provider's change, if any, comes last. The fee comes from the provider's inputs. `build_top_up_transaction_v1` and `check_top_up_transaction_v1` refuse a top-up that adds nothing, changes the committee, or misses the stage's size.
 
 ### Signing
 
 Only the provider's own pool moves, and only the provider adds coins. The key holders take part because the old collateral is locked by their keys.
 
 1. The provider asks for the top-up with a request signed by its provider key, naming its own outputs to add and a change script. The service looks each output up on both nodes (it must be unspent, in a block, and a witness program), sets the miner fee from the fee reading, builds the transaction, and puts it out for signing for 12 hours.
-2. Each key holder signs the BIP341 signature hash of input 0 for the committee-only leaf. That hash commits to every input's amount and script and to every output, so a signature cannot be moved to a transaction that adds, drops or changes anything.
+2. Each key holder runs `abslctl sign-top-up`, which rebuilds the transaction from the pool's entry file, and signs the BIP341 signature hash of input 0 for the provider-and-key-holders leaf; the provider signs that input too. That hash commits to every input's amount and script and to every output, so a signature cannot be moved to a transaction that adds, drops or changes anything.
 3. The provider signs its own inputs with its wallet and sends those witnesses. This is also how it consents: no top-up can be completed without it.
 4. With the committee's threshold and every provider witness held, the service assembles the transaction and hands it to both nodes. If a node refuses it, the provider's witnesses are dropped and can be sent again; the key holders' signatures were verified on arrival and are kept.
 
@@ -64,20 +64,19 @@ Once the top-up is six blocks deep the successor is registered with reason top-u
 
 ## 5. What the daemon does
 
-On every tick, for each pool that holds collateral: if both nodes show its output spent by a transaction at least six blocks deep, the daemon tries to register the successor, first as a paid refund (last output), then as a top-up (first output). On success it watches the new output from then on. After a restart it rebuilds the successors from its records.
+On every tick, for each pool that holds collateral: if both nodes show its output spent by a transaction at least six blocks deep, the daemon tries to register the successor, from the notes the spend left at the pool's script. On success it watches the new output from then on. After a restart it rebuilds the successors from its records.
 
 A retired pool's public status carries `successor_pool_id`.
 
 ## What is proven and what is not
 
-A store test follows one pool through a refund, a short successor, a top-up and a full successor, and then refunds an order opened two pools earlier from the collateral's current output.
+The Signet run follows a pool through a refund, a short successor that takes a second order, a top-up and a full successor, at stages 1 and 3. A store test also refunds an order opened two pools earlier.
 
 Not built or not decided:
 
-- **A refund that becomes ready while another is out waits** for the successor, then for a new 144-block round against it (`refund-payout-v1.md`). Nothing shortens that wait.
-- **Signing the top-up.** It needs the provider and the committee. The transaction can be built and checked; collecting those signatures is manual.
+- **Refunds of one pool are paid one after another**; a refund that becomes ready while another is out waits for it (`refund-payout-v1.md`).
 - **The order limit does not grow back** as the inherited orders close. It is recomputed only at the next succession.
-- **Stage-up** is not yet a succession reason.
+- **A move to new key holders or a higher stage** is not a succession: it registers a new pool linked to the old one (`committee-stages-v1.md`, section 4).
 - Orders that were queued but not yet accepted when a pool retired are never accepted.
 - The fee reserve is carried over unchanged.
 - The daemon's succession tick has no test of its own; the store method it calls does.

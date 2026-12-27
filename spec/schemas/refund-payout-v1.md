@@ -1,6 +1,6 @@
 # Acting on a decision: closing the order and paying the refund (working draft)
 
-**Status:** implemented in Rust on 2026-12-15 against mock nodes. Not ratified, not independently reviewed, never broadcast on any real network, not for real funds.
+**Status:** built and run on a private Signet (updated 27 December 2026). Not ratified, not audited, not for real funds.
 
 **Why it exists.** `judge-vote-v1.md` ends with a signed decision. This document says what the sequencer does with it. There are two outcomes and nothing in between: no refund, or a refund of the order's full sats principal.
 
@@ -24,58 +24,28 @@ At stage 1 the majority and the signing number are both two, so there is never a
 
 When the payer placed the order, its signed intent carried a commitment to a refund script. To be refunded the payer reveals the script and its salt with that signed intent (`POST /v1/pools/{pool_id}/orders/{order_id}/refund-destination`). The sequencer accepts it only if the three open the commitment of the accepted order. The destination therefore cannot be changed after the dispute, by anyone.
 
-## 4. Rounds: one transaction for the refunds of 144 blocks
+## 4. The refund transaction
 
-A refund is *ready* when its order has a refund decision and the payer has revealed the destination. When the first ready refund for a collateral output is seen, the chain height is noted and a round of **144 blocks** begins. Every refund that becomes ready during the round joins it. When the round ends, one transaction pays them all. The round is also the quiet period the Rulebook sets before this kind of payout.
+The refund is the one the provider signed in advance, before any invoice was shown, at 2, 15 and 100 sat/vB, from the order's own notes to the payer's committed script, for the order's full principal. Its exact shape is in [`note-refunds-v1.md`](note-refunds-v1.md).
 
-Only one refund transaction may be out per collateral output, because a second would spend the same coins and could never confirm. A refund that becomes ready while a transaction is out waits. Once that transaction confirms and the leftover collateral is registered as the successor pool (`pool-succession-v1.md`), a new round begins against the successor.
+When a refund is decided and its destination revealed, a round of **144 blocks** begins. When it ends, the service puts out the cheapest level whose rate is at least the fee rate both nodes report. Refunds of one pool are paid one after another. A refund no block takes within an hour is replaced by the next level.
 
-At most 500 refunds go into one transaction, the limit the fee reserve is sized for. Any beyond that wait for the next round.
+The transaction, its inputs' previous outputs and the messages to sign are public at `GET /v1/pools/{pool_id}/orders/{order_id}/refund`.
 
-## 5. The refund transaction
+## 5. Signing
 
-For the refunds of a round, the sequencer builds one transaction:
+The provider's signatures are already on every input. A key holder signs each input with its committee key and posts them (`POST .../refund/signatures`). The service accepts a signature only if it is a valid BIP340 signature, by a committee key seated on the pool, over that input. With the threshold held, it attaches the witnesses and publishes the finished transaction.
 
-| Part | Value |
-|---|---|
-| Input | the pool's active collateral output, spent by the committee-only leaf (path P1) |
-| Outputs 0 to n−1 | one per refund, in order of order ID: that payer's refund script, that order's full principal |
-| Last output | the same collateral script, everything that is left |
-| Fee | taken from the last output only: the transaction's size at twice the last feerate both nodes agreed on, at most 100 sat/vB; 100 sat/vB if there is no reading |
+A key holder that does not sign within 12 hours is held: its own pools refuse new orders until it signs or the refund is fully signed. Open orders are never touched.
 
-The collateral script is rebuilt from the pool's key profile and must hash to the registered collateral policy. The transaction and the 32-byte message to sign are public at `GET /v1/pools/{pool_id}/orders/{order_id}/refund`.
+Key holders today sign the messages the service shows; a command that rebuilds the refund from the public record before signing is not built yet ([audit pack](../../docs/audit/README.md), section 8).
 
-Bitcoin Script does not check a decision. Each key holder must run `check_p1_refund_transaction_v1` against the published decision and destination before signing.
+## 6. Broadcast and confirmation
 
-## 6. Signing
+The service sends the finished refund to both nodes once. When both show it **six blocks deep**, it appends a signed release for the order, which is closed as refunded, and the leftover notes are registered as the successor pool ([`pool-succession-v1.md`](pool-succession-v1.md)). If the nodes show the notes spent by something else, nothing is sent, the pool is halted, and a person must act. After a reorg the refund is sent again.
 
-A key holder signs the message with its committee key and posts the signature (`POST .../refund/signatures`, under any order the transaction refunds). One signature covers every order in the transaction. The sequencer accepts it only if it is a valid BIP340 signature, by a committee key seated on this pool, over this transaction. Each stored signature can go into the Bitcoin witness unchanged.
+## What is proven
 
-When the needed number is held, the sequencer attaches the witness and publishes the finished transaction as `signed_transaction_hex`.
+The Signet run pays a refund on Bitcoin at stages 1 and 3, both nodes checking every script and signature. Tests check that a refund is invalid with one signature fewer, and that the signatures stop being valid if the payer is paid one sat less or the coins sent elsewhere.
 
-Key holders have 12 hours. If the time passes without enough signatures, every key holder that has not signed is held until it signs or the refund is fully signed: a provider's own pools refuse new orders, and a wallet's own new orders are refused. Open orders are never touched. A key holder that signed is not held, even while others are.
-
-## 7. Broadcast and confirmation
-
-Once a refund is fully signed, the sequencer's daemon hands the finished transaction to both of its Bitcoin nodes. It sends it only if neither node already knows a transaction spending the collateral, so it is broadcast once. The first node must accept it; the second may already have it by relay.
-
-On every tick the daemon asks both nodes what spends the collateral. They must agree on the chain tip and on the spender, and a confirmation count must match the block height they report. If they disagree there is no answer and the daemon asks again on the next tick.
-
-When both nodes show the refund transaction **six blocks deep**, the sequencer appends a signed release for each order the transaction refunds. Each is closed as refunded, its capacity is free, and the pool's public status counts it under `orders_refunded` as well as `orders_appealed`. A release of an appealed order is accepted only when a no-refund decision exists or the order's refund is recorded as paid; replaying the ledger applies the same rule.
-
-If the nodes report the collateral spent by a different transaction, the refund can never confirm. Nothing is sent, the daemon logs it, and a person must act.
-
-## What is proven and what is not
-
-Tests run the finished transaction through a Script interpreter for all three committee sizes: it is a valid spend with exactly the needed signatures, invalid with one fewer, and the signatures stop being valid if the payer is paid one sat less or the collateral is sent elsewhere.
-
-Not built or not checked:
-
-- **Reorganisations after six confirmations** are not handled: a closed order is not reopened.
-- **Fee bumping.** A refund that is stuck in the mempool is not replaced with a higher fee.
-- **The round is enforced by the daemon's tick only.** A direct call to the store's `open_refund_signing` or `open_refund_batch` builds a transaction at once; the one-transaction-per-output rule still applies to it.
-- A round is counted from the first ready refund the sequencer sees, not from fixed block heights.
-- The source value is the registered collateral amount and the collateral is assumed to be a single output.
-- The smallest output allowed is a working 546 sats.
-- A decision and its release event are two database writes, not one.
-- The refund routes and the daemon's broadcast tick are covered by store and verifier tests with node doubles, not by HTTP tests or a real node.
+Not built: a checking command for key holders; a refund above 100 sat/vB.

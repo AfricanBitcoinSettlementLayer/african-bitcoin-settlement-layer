@@ -1,8 +1,8 @@
 # Block 6 — An honest case record
 
-**Status:** built; stand-in nodes and tests pass. The Signet run is the next step. A prototype: not audited, not for real funds.
+**Status:** built and run on Signet, stages 1 and 3 (27 December 2026). A prototype: not audited, not for real funds.
 
-Block 5 ([`ABSL_BLOCK5_DISPUTE_ENGINE.md`](05-dispute-rules.md)) decides a case. Block 6 makes sure the one service that runs it cannot quietly bend the record: drop a vote, move a deadline, redraw the judges, draw from a different list, or leave a payer off the list.
+Block 5 ([Judging](05-dispute-rules.md)) decides a case. Block 6 makes sure the one service that runs it cannot quietly bend the record: drop a vote, move a deadline, redraw the judges, draw from a different list, or leave a payer off the list.
 
 ## The judging log
 
@@ -24,13 +24,12 @@ The pool's blocks stop, so new orders stop, until the service fixes it. Refunds 
 
 ## The record checker
 
-`abslctl check-pool` checks the log with no key and no trust in the service: it chains, the key holders' pins match it, every vote is by a drawn judge, and every decision is its round's votes and the decision the service shows. With a Bitcoin node of the checker's own (`--node-rpc 127.0.0.1:<port> --node-cookie <file>`) it also checks that each draw value is a real block mined after its appeal was seen, and that each refund the record calls paid has six confirmations and pays the order's amount.
+`abslctl check-pool`, and the TypeScript checker, check the log with no key and no trust in the service: it chains, the key holders' pins match it, every vote is by a drawn judge, and every decision is its round's votes and the decision the service shows. With a Bitcoin node of its own, the Rust checker (`--node-rpc 127.0.0.1:<port> --node-cookie <file>`) also checks that each draw value is a real block mined after its appeal was seen, and that each refund the record calls paid has six confirmations and pays the order's amount. It also confirms that the pool's collateral is unspent, deep enough and locked to the script rebuilt from the provider's and the seats' keys.
 
 ## What is left out
 
 - A payer that does not look for itself on a list, or a judge that sends its vote only to the service, is protected only by the key holders' other checks and the checker.
 - The registrar's word on who is one business, and on a suspension, is not proven.
-- The checker does not yet confirm the collateral itself on Bitcoin.
 
 ## Removed
 
