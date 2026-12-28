@@ -48,7 +48,9 @@ pub(crate) fn acceptor_from_env() -> Result<Option<TlsAcceptor>, String> {
     let (cert, key) = match (cert, key) {
         (None, None) => return Ok(None),
         (Some(cert), Some(key)) => (cert, key),
-        _ => return Err("set both ABSL_TLS_CERT_FILE and ABSL_TLS_KEY_FILE, or neither".to_owned()),
+        _ => {
+            return Err("set both ABSL_TLS_CERT_FILE and ABSL_TLS_KEY_FILE, or neither".to_owned());
+        }
     };
     let chain: Vec<CertificateDer<'static>> = rustls_pemfile::certs(
         &mut std::fs::read(&cert)
@@ -100,14 +102,15 @@ pub(crate) async fn serve_tls(
             else {
                 return;
             };
-            let service = hyper::service::service_fn(move |mut request: Request<hyper::body::Incoming>| {
-                request.extensions_mut().insert(ConnectInfo(peer));
-                let app = app.clone();
-                async move {
-                    let request = request.map(Body::new);
-                    tower::ServiceExt::oneshot(app, request).await
-                }
-            });
+            let service =
+                hyper::service::service_fn(move |mut request: Request<hyper::body::Incoming>| {
+                    request.extensions_mut().insert(ConnectInfo(peer));
+                    let app = app.clone();
+                    async move {
+                        let request = request.map(Body::new);
+                        tower::ServiceExt::oneshot(app, request).await
+                    }
+                });
             let _ = hyper::server::conn::http1::Builder::new()
                 .serve_connection(TokioIo::new(tls), service)
                 .await;

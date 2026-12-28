@@ -14,6 +14,10 @@
 - [Every rule the code enforces](../spec/ABSL_IMPLEMENTED_RULEBOOK.md)
 - [Record formats](../spec/schemas/README.md) and [test files](../spec/vectors/README.md)
 
+## For providers
+
+- [A provider's first pool](provider-first-pool.md): keys, collateral, key holders, opening the pool, and what to do while it runs
+
 ## For engineers and operators
 
 - [Architecture: engineering view](ABSL_CURRENT_ARCHITECTURE.md): programs, timers, data and trust boundaries

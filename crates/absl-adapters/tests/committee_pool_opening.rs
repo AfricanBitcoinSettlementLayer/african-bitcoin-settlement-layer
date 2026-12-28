@@ -1252,8 +1252,12 @@ fn a_pool_whose_coins_stopped_still_gets_blocks_that_pin_its_judging() {
         .halt_pool(CHAIN, pool_id, "collateral_spent")
         .unwrap();
     let judges = seeds_of(&draw.judges);
-    fixture.vote(pool_id, 61, judges[0], Refund, opened + 10).unwrap();
-    fixture.vote(pool_id, 61, judges[1], NoRefund, opened + 20).unwrap();
+    fixture
+        .vote(pool_id, 61, judges[0], Refund, opened + 10)
+        .unwrap();
+    fixture
+        .vote(pool_id, 61, judges[1], NoRefund, opened + 20)
+        .unwrap();
     fixture
         .vote(pool_id, 61, judges[2], Refund, opened + 30)
         .unwrap()
@@ -1267,7 +1271,10 @@ fn a_pool_whose_coins_stopped_still_gets_blocks_that_pin_its_judging() {
         .unwrap()
         .expect("a block to pin the judging");
     assert!(proposal.block.block.entries.is_empty());
-    assert_eq!((proposal.judging_count, proposal.judging_hash), (count, hash));
+    assert_eq!(
+        (proposal.judging_count, proposal.judging_hash),
+        (count, hash)
+    );
 }
 
 #[test]

@@ -380,7 +380,8 @@ impl SqliteSequencerStore {
             .lock()
             .map_err(|_| SequencerStoreError::LockPoisoned)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let renewal = open_note_renewal_in(&transaction, &self.sequencer_key, pool_id, feerate, now)?;
+        let renewal =
+            open_note_renewal_in(&transaction, &self.sequencer_key, pool_id, feerate, now)?;
         transaction.commit()?;
         Ok(renewal)
     }
@@ -513,8 +514,8 @@ pub(super) fn open_note_renewal_in(
         return Ok(open);
     }
     let head = collateral_head(&transaction, pool_id)?;
-    let pool = notes::pool_notes(&transaction, head)?
-        .ok_or(SequencerStoreError::PoolNotHeldAsNotes)?;
+    let pool =
+        notes::pool_notes(&transaction, head)?.ok_or(SequencerStoreError::PoolNotHeldAsNotes)?;
     if exit::exit_of(&transaction, head)?.is_some()
         || refund_waits_on(&transaction, head)?
         || notes::unpaid_refund_on(&transaction, head)?
@@ -584,7 +585,6 @@ pub(super) fn open_note_renewal_in(
             to_i64(now)?
         ],
     )?;
-    let renewal =
-        renewal_of(&transaction, head)?.ok_or(SequencerStoreError::Corrupt("renewal"))?;
+    let renewal = renewal_of(&transaction, head)?.ok_or(SequencerStoreError::Corrupt("renewal"))?;
     Ok(renewal)
 }

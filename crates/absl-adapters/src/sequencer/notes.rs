@@ -550,9 +550,10 @@ impl SqliteSequencerStore {
         let mut statement = connection.prepare(
             "SELECT txid FROM sequencer_refund_replaced WHERE pool_id=?1 AND order_id=?2 ORDER BY replaced_at",
         )?;
-        let rows = statement.query_map(params![pool_id.as_slice(), order_id.as_slice()], |row| {
-            row.get::<_, Vec<u8>>(0)
-        })?;
+        let rows = statement
+            .query_map(params![pool_id.as_slice(), order_id.as_slice()], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })?;
         let mut txids = Vec::new();
         for row in rows {
             txids.push(fixed::<32>(&row?, "txid")?);

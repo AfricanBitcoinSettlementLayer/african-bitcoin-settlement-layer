@@ -38,6 +38,7 @@ mod fault;
 mod judgelist;
 mod keyholder;
 mod provider;
+mod provider_order;
 use secp256k1::SecretKey;
 use serde_json::{Value, json};
 
@@ -177,11 +178,14 @@ For a pool's provider and its key holders:
 
   abslctl pool-entry --provider-key <key> --backup-key <key>
                      --committee-keys <key,key,...> [--nums-tweak <hex>]
+                     [--pool-sats <sats>]
   abslctl pool-entry ... --nums-tweak <hex> --chain-genesis <hash>
                      --funding-tx <hex or file> [--seats <file>] [--out <file>]
 
-    First run: prints the pool's address and a new NUMS tweak. Fund the
-    address with twenty equal outputs, then run it again with the same keys
+    First run: prints the pool's address and a new NUMS tweak; with
+    --pool-sats, also a transaction of twenty equal notes for a wallet to
+    fund (`bitcoin-cli fundrawtransaction`). Fund the address with twenty
+    equal outputs, then run it again with the same keys
     and tweak and the funding transaction: it writes the pool's entry file,
     ready for `register-pool`. --seats is a file of the key holders' hex
     seat records, one per line.
@@ -236,6 +240,17 @@ fn main() -> ExitCode {
         Some("top-up") => provider::top_up_command(&arguments[1..]),
         Some("top-up-finish") => provider::top_up_finish_command(&arguments[1..]),
         Some("sign-top-up") => provider::sign_top_up_command(&arguments[1..]),
+        Some("provider-admission") => provider_order::provider_admission_command(&arguments[1..]),
+        Some("admit-provider") => provider_order::admit_provider_command(&arguments[1..]),
+        Some("publish-rails") => provider_order::publish_rails_command(&arguments[1..]),
+        Some("seat") => provider_order::seat_command(&arguments[1..]),
+        Some("presign-refund") => provider_order::presign_refund_command(&arguments[1..]),
+        Some("send-package") => provider_order::send_package_command(&arguments[1..]),
+        Some("report-paid") => provider_order::report_paid_command(&arguments[1..]),
+        Some("file-statement") => provider_order::file_statement_command(&arguments[1..]),
+        Some("leave") => provider_order::leave_command(&arguments[1..]),
+        Some("release") => provider_order::release_command(&arguments[1..]),
+        Some("sign-release") => provider_order::sign_release_command(&arguments[1..]),
         Some("help" | "--help" | "-h") | None => {
             print!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -551,7 +566,10 @@ fn check_pool_command(arguments: &[String]) -> Result<(), String> {
     let record_to = flag(arguments, "--record")?.map(std::path::PathBuf::from);
     if let Some(path) = &record_to {
         if path.exists() {
-            return Err(format!("{} already exists; --record never overwrites", path.display()));
+            return Err(format!(
+                "{} already exists; --record never overwrites",
+                path.display()
+            ));
         }
     }
     let kept: Vec<SignedLedgerHeadV1> = match flag(arguments, "--kept-head")? {
@@ -636,13 +654,19 @@ impl Node {
 
 impl abslctl::check::Chain for Node {
     fn unspent(&self, txid: &str, vout: u32) -> Result<Option<(u64, String, u64)>, String> {
-        match self.0.read_call("gettxout", serde_json::json!([txid, vout, false])) {
+        match self
+            .0
+            .read_call("gettxout", serde_json::json!([txid, vout, false]))
+        {
             Ok(output) if output.is_null() => Ok(None),
             Ok(output) => Ok(Some((
                 output["value"]
                     .as_f64()
                     .map_or(0, |btc| (btc * 100_000_000.0).round() as u64),
-                output["scriptPubKey"]["hex"].as_str().unwrap_or_default().to_owned(),
+                output["scriptPubKey"]["hex"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
                 output["confirmations"].as_u64().unwrap_or(0),
             ))),
             Err(_) => self.answering().map(|()| None),
@@ -700,10 +724,8 @@ fn backup_command(arguments: &[String]) -> Result<(), String> {
     refuse_unknown(arguments, &["--database", "--out"])?;
     let database = flag(arguments, "--database")?.ok_or("--database is required")?;
     let out = flag(arguments, "--out")?.ok_or("--out is required")?;
-    let report = absl_adapters::backup::backup(
-        std::path::Path::new(database),
-        std::path::Path::new(out),
-    )?;
+    let report =
+        absl_adapters::backup::backup(std::path::Path::new(database), std::path::Path::new(out))?;
     println!(
         "BACKED UP {database} to {out}: {} bytes, checked; {} pool(s), {} block(s), {} order event(s)",
         report.bytes, report.pools, report.blocks, report.order_events

@@ -156,7 +156,55 @@ impl ProviderAdmissionV1 {
     }
 }
 
+impl ProviderAdmissionV1 {
+    /// The provider's half of its admission: its signature over the record.
+    /// The registrar adds its own with [`SignedProviderAdmissionV1::countersign`].
+    ///
+    /// # Errors
+    /// `InvalidProviderAdmission` when the key is not the record's provider.
+    pub fn provider_signature(
+        &self,
+        provider_secret: &SecretKey,
+    ) -> Result<[u8; 64], ProtocolError> {
+        sign_as(
+            &self.provider_key,
+            provider_secret,
+            digest(PROVIDER_SIGN_DOMAIN, &self.encode()?),
+            ProtocolError::InvalidProviderAdmission,
+        )
+    }
+}
+
 impl SignedProviderAdmissionV1 {
+    /// The registrar's half: it checks the provider's signature, then signs.
+    ///
+    /// # Errors
+    /// `InvalidSchnorrSignature` when the provider's signature is not valid,
+    /// `InvalidProviderAdmission` when the key is not the record's registrar.
+    pub fn countersign(
+        record: ProviderAdmissionV1,
+        provider_signature: [u8; 64],
+        registrar_secret: &SecretKey,
+    ) -> Result<Self, ProtocolError> {
+        let bytes = record.encode()?;
+        verify_as(
+            &record.provider_key,
+            &provider_signature,
+            digest(PROVIDER_SIGN_DOMAIN, &bytes),
+        )?;
+        let registrar_signature = sign_as(
+            &record.registrar_key,
+            registrar_secret,
+            digest(PROVIDER_REGISTRAR_SIGN_DOMAIN, &bytes),
+            ProtocolError::InvalidProviderAdmission,
+        )?;
+        Ok(Self {
+            record,
+            provider_signature,
+            registrar_signature,
+        })
+    }
+
     pub fn sign(
         record: ProviderAdmissionV1,
         provider_secret: &SecretKey,

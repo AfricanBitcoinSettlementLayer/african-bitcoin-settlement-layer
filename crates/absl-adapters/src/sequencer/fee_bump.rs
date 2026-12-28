@@ -193,8 +193,14 @@ impl SqliteSequencerStore {
             "UPDATE sequencer_pool_exits SET raw_transaction=NULL, sighashes=NULL, released_sats=NULL, miner_fee_sats=NULL, signatures_needed=NULL, opened_at=NULL, broadcast_at=NULL WHERE pool_id=?1",
             params![head.as_slice()],
         )?;
-        let bumped =
-            exit::open_exit_release_in(&transaction, &self.sequencer_key, head, &payout, feerate, now)?;
+        let bumped = exit::open_exit_release_in(
+            &transaction,
+            &self.sequencer_key,
+            head,
+            &payout,
+            feerate,
+            now,
+        )?;
         let Some(release) = bumped.release.as_ref() else {
             return Ok(None);
         };

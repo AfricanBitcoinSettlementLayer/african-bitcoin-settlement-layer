@@ -42,7 +42,7 @@
 
 - **Built and run on Signet:** blocks 1 to 7, and the Signet part of block 10.
 - **Built and tested, not yet run against a service:** the payer SDK.
-- **Next:** Lightning (LNURL-pay with LUD-21 verify), checking commands for key holders on refunds, releases and moves, and a guide for a provider's first pool.
+- **Next:** the Signet run of the new provider commands, Lightning (LNURL-pay with LUD-21 verify), and checking commands for key holders on refunds and moves.
 - **Then:** testing with real payers and providers, an outside audit, and a small capped pilot.
 
 ## What ABSL cannot promise

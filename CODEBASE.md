@@ -10,7 +10,7 @@
 | `crates/absl-engine` | Rules with no network or database: capacity, stages and judge draws, and the refund amount (always the whole order). |
 | `crates/absl-adapters` | The sequencer's SQLite ledger and everything it does over time (`sequencer.rs`, `sequencer/`): blocks, events, notes, refunds signed in advance, judging, refunds, top-ups, renewals, exits, moves, heads, faults, takeovers. Also the collateral script and descriptor, the two-node Bitcoin Core client and monitor, the BOLT11 invoice reader, backups, and the HTTP and TLS client. |
 | `apps/absl-sequencerd` | The sequencer service: its HTTP routes, one-minute block timer, Bitcoin timer, TLS and request limits, and the standby that can carry a pool on. |
-| `apps/abslctl` | Commands: open a pool, check a pool's record (`check-pool`), back up and restore, key holders' block signing, head witnessing and watches, fault proofs, handovers, provider pool entries, renewals and top-ups, and key files. |
+| `apps/abslctl` | Commands: open a pool, check a pool's record (`check-pool`), back up and restore, key holders' block signing, seats, head witnessing and watches, fault proofs, handovers, and key files; for providers, admission, rails, pool entries, refunds signed in advance, packages, "paid" reports, statements, renewals, top-ups, leaving and releases ([provider guide](docs/provider-first-pool.md)). |
 | `clients/absl-verify-ts` | A second record checker in TypeScript, written from the specs and sharing no code with the Rust. |
 | `clients/absl-payer-ts` | A payer SDK in TypeScript: sign, check and seal everything a payer's wallet does for an order. |
 | `clients/absl-wallet-sdk` | Rust checks a wallet runs on an order package and a fiat offer before paying. |
@@ -26,8 +26,7 @@ They are kept so their tests still run; nothing new is built on them.
 ## Not built yet
 
 - **Lightning.** Invoices are read and checked, and a payment is proven by its preimage, but no Lightning node is connected. Planned: each provider gives an LNURL-pay link with LUD-21 verify.
-- **Checking commands for key holders on refunds, releases and moves.** Renewals and top-ups have them. See the [audit pack](docs/audit/README.md), section 8.
-- **A provider SDK** outside the Rust commands.
+- **A command for moving up a stage**, and **checking commands for key holders on refunds and moves** ([provider guide](docs/provider-first-pool.md)).
 
 ## Tests
 

@@ -236,7 +236,11 @@ fn prompted_passphrase() -> Result<String, String> {
     let stty = |setting: &str| {
         std::process::Command::new("stty")
             .arg(setting)
-            .stdin(terminal.try_clone().map_or_else(|_| std::process::Stdio::null(), Into::into))
+            .stdin(
+                terminal
+                    .try_clone()
+                    .map_or_else(|_| std::process::Stdio::null(), Into::into),
+            )
             .status()
             .is_ok_and(|status| status.success())
     };

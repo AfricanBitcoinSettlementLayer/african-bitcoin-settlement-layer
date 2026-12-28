@@ -30,6 +30,7 @@ ABSL is an open protocol, with a prototype in Rust, for settling Bitcoin-to-loca
 3. [Architecture and status](docs/architecture-and-status.md)
 4. [Every rule the code enforces](spec/ABSL_IMPLEMENTED_RULEBOOK.md)
 5. [The audit pack](docs/audit/README.md), for a security reviewer
+6. [A provider's first pool](docs/provider-first-pool.md), for a provider joining
 
 ## What is in this repository
 

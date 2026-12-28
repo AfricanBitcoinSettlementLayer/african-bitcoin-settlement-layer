@@ -91,7 +91,6 @@ use absl_protocol::{
     pool_block::SignedPoolBlockV1,
     pool_lifecycle::{PoolOrderActionKind, PoolOrderActionV1},
     pool_registration::{PoolOutPointV1, PoolRegistrationV1, SignedPoolRegistrationV1},
-    provider_rails::{ListedRail, ProviderRailsV1, RailProof, SignedProviderRailsV1},
     refund::refund_commitment,
     relay_access::{RelayAccessV1, SignedRelayAccessV1},
     terms::TermsV2,
@@ -247,6 +246,9 @@ impl Wallet {
 
 struct Chain {
     wallet: Wallet,
+    /// Node 2's command line: used only to hand it blocks node 1 has mined
+    /// when it is slow to fetch them, and for the reorg step.
+    node2: Wallet,
     verifier: BitcoinCoreQuorumVerifier,
     mining_address: String,
 }
@@ -257,9 +259,13 @@ impl Chain {
         let (start, _) = self.verifier.agreed_tip().map_err(fail("chain tip"))?;
         let target = start + blocks;
         let mut left = blocks;
+        // `generatetoaddress` can return fewer blocks than asked for: its try
+        // limit covers the whole batch, and Signet's difficulty rises as the
+        // chain grows. So count the blocks it really made.
+        let mut empty_batches = 0;
         while left > 0 {
             let batch = left.min(12);
-            self.wallet.call(
+            let made = self.wallet.call(
                 false,
                 &[
                     "generatetoaddress",
@@ -268,22 +274,103 @@ impl Chain {
                     MINING_TRIES,
                 ],
             )?;
-            left -= batch;
+            let made = serde_json::from_str::<Vec<String>>(&made)
+                .map_or(0, |hashes| u32::try_from(hashes.len()).unwrap_or(0))
+                .min(left);
+            if made == 0 {
+                empty_batches += 1;
+                if empty_batches >= 3 {
+                    return Err(format!(
+                        "node 1 mined no block in three tries: this private Signet's \
+                         difficulty is too high. Start a fresh one (see \
+                         docs/ABSL_SIGNET_LIVE_RUN.md, \"Start a fresh Signet\")"
+                    ));
+                }
+                continue;
+            }
+            empty_batches = 0;
+            left -= made;
             if blocks > 12 {
                 println!("        mined {} of {blocks} blocks", blocks - left);
             }
         }
-        for _ in 0..600 {
+        // Node 2 normally fetches the blocks from node 1 within a second or
+        // two. On a busy laptop it can fall behind, so after a few seconds
+        // the run hands it the missing blocks itself. That only speeds up
+        // what the peer connection does: node 2 still checks every block.
+        for round in 0..1500 {
             if let Ok((height, hash)) = self.verifier.agreed_tip() {
                 if height >= target {
                     return Ok((height, hash));
                 }
             }
+            if round % 25 == 24 {
+                self.catch_up_node2(target);
+            }
             std::thread::sleep(Duration::from_millis(200));
         }
         Err(format!(
-            "the two nodes did not both reach block {target} within two minutes"
+            "the two nodes did not both reach block {target} within five minutes\n{}",
+            self.node_report()
         ))
+    }
+
+    /// Where each node stands, to show why they did not agree.
+    fn node_report(&self) -> String {
+        let read = |node: &Wallet, arguments: &[&str]| {
+            node.call(false, arguments)
+                .unwrap_or_else(|error| format!("(failed: {error})"))
+        };
+        let mut report = String::new();
+        for (name, node) in [("node 1", &self.wallet), ("node 2", &self.node2)] {
+            report.push_str(&format!(
+                "  {name}: height {}, best block {}, {} connection(s)\n",
+                read(node, &["getblockcount"]),
+                read(node, &["getbestblockhash"]),
+                read(node, &["getconnectioncount"]),
+            ));
+        }
+        let tips = read(&self.node2, &["getchaintips"]);
+        let short: String = tips.lines().take(24).collect::<Vec<_>>().join("\n");
+        report.push_str(&format!("  node 2 chain tips:\n{short}\n"));
+        if let Ok(height) = read(&self.node2, &["getblockcount"]).parse::<u32>() {
+            if let Ok(hash) = self
+                .wallet
+                .call(false, &["getblockhash", &(height + 1).to_string()])
+            {
+                if let Ok(block) = self.wallet.call(false, &["getblock", &hash, "0"]) {
+                    report.push_str(&format!(
+                        "  node 2 on node 1's next block {hash}: {}\n",
+                        read(&self.node2, &["submitblock", &block])
+                    ));
+                }
+            }
+        }
+        report
+    }
+
+    /// Give node 2 any block up to `target` that node 1 has and it lacks.
+    fn catch_up_node2(&self, target: u32) {
+        let Ok(have) = self.node2.call(false, &["getblockcount"]) else {
+            return;
+        };
+        let Ok(have) = have.parse::<u32>() else {
+            return;
+        };
+        for height in have + 1..=target {
+            let Ok(hash) = self
+                .wallet
+                .call(false, &["getblockhash", &height.to_string()])
+            else {
+                return;
+            };
+            let Ok(block) = self.wallet.call(false, &["getblock", &hash, "0"]) else {
+                return;
+            };
+            if self.node2.call(false, &["submitblock", &block]).is_err() {
+                return;
+            }
+        }
     }
 
     /// Wait until both nodes report the same thing for a mempool fact.
@@ -744,6 +831,11 @@ fn run() -> Step<()> {
         node_dir: node2_dir.clone(),
         wallet: String::new(),
     };
+    let node2_for_chain = Wallet {
+        cli: cli.clone(),
+        node_dir: node2_dir.clone(),
+        wallet: String::new(),
+    };
     let wallet = Wallet {
         cli,
         node_dir: node1_dir,
@@ -751,6 +843,7 @@ fn run() -> Step<()> {
     };
     wallet.ensure_loaded()?;
     let chain = Chain {
+        node2: node2_for_chain,
         mining_address: wallet.new_address()?,
         wallet,
         verifier: BitcoinCoreQuorumVerifier::new(
@@ -931,6 +1024,25 @@ fn run() -> Step<()> {
             .output()
             .map_err(|error| format!("could not run {}: {error}", abslctl_binary.display()))
     };
+    // Run an abslctl command that must succeed; show what it printed.
+    let ctl = |args: &[&str], keys: &[(&str, &Path)]| -> Step<String> {
+        let owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        let output = abslctl(&owned, keys)?;
+        let printed = String::from_utf8_lossy(&output.stdout).into_owned();
+        if !output.status.success() {
+            return Err(format!(
+                "abslctl {} failed: {}",
+                args.first().copied().unwrap_or_default(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(printed)
+    };
+    let show = |printed: &str| {
+        for line in printed.lines() {
+            println!("        | {line}");
+        }
+    };
     let sequencer_key_file = lock_key("sequencer", &sequencer)?;
     let sequencer_file_text =
         std::fs::read_to_string(&sequencer_key_file).map_err(fail("key file"))?;
@@ -975,8 +1087,9 @@ fn run() -> Step<()> {
                 "ABSL_FEE_BUMP_AFTER_SECS",
                 REFUND_BUMP_AFTER_SECONDS.to_string(),
             ),
-            // After the run's reorg, a minute of leniency, not an hour.
-            ("ABSL_REORG_GRACE_SECS", "60".to_owned()),
+            // After the run's reorg, five minutes of leniency, not an hour:
+            // enough for real Signet blocks to reach both nodes.
+            ("ABSL_REORG_GRACE_SECS", "300".to_owned()),
         ]
     };
     std::fs::write(&pools_file, json!({"pools": []}).to_string()).map_err(fail("pools file"))?;
@@ -987,25 +1100,42 @@ fn run() -> Step<()> {
         &api,
     )?;
     println!("        daemon log: {}", daemon_log.display());
-    let admission = |label: &str| -> Step<Value> {
-        let record = SignedProviderAdmissionV1::sign(
-            ProviderAdmissionV1 {
-                chain_genesis_hash: chain_id,
-                provider_key: keys.public(label),
-                registrar_key: sequencer_key,
-                identity_commitment: keys.bytes(&format!("identity-{label}")),
-                registered_at: started - 60,
-                valid_until: started + 30 * 86_400,
-            },
-            &keys.secret(label),
-            &sequencer,
-        )
-        .map_err(fail("provider admission"))?;
-        Ok(json!({"record_hex": hex(&record.encode().map_err(fail("encode admission"))?)}))
+    // Each provider signs its half of its admission with abslctl; the
+    // registrar (here the sequencer's operator) countersigns it with abslctl
+    // and hands it to the service.
+    let admit = |label: &str| -> Step<String> {
+        let half = work_dir.join(format!("absl-daemon-run-{started}-admission-{label}.txt"));
+        let key_file = lock_key(label, &keys.secret(label))?;
+        let signed = ctl(
+            &[
+                "provider-admission",
+                "--chain-genesis",
+                &hex(&chain_id),
+                "--registrar-key",
+                &hex(&sequencer_key),
+                "--identity",
+                &hex(&keys.bytes(&format!("identity-{label}"))),
+                "--out",
+                &half.display().to_string(),
+            ],
+            &[("ABSL_PROVIDER_KEY_FILE", key_file.as_path())],
+        )?;
+        let admitted = ctl(
+            &[
+                "admit-provider",
+                "--admission",
+                &half.display().to_string(),
+                "--daemon",
+                &bind,
+            ],
+            &[("ABSL_SEQUENCER_KEY_FILE", sequencer_key_file.as_path())],
+        )?;
+        Ok(signed + &admitted)
     };
-    api.post("/v1/providers", &admission("provider")?, 201)?;
+    let admitted = admit("provider")?;
+    show(&admitted);
     for label in &operators {
-        api.post("/v1/providers", &admission(label)?, 201)?;
+        admit(label)?;
     }
     let payer_registration = SignedPayerRegistrationV1::sign(
         PayerRegistrationV1 {
@@ -1036,34 +1166,22 @@ fn run() -> Step<()> {
     )?;
     // The provider publishes the rails it pays out on, each with the proof it
     // will show the judges if a payout is disputed.
-    let rails = SignedProviderRailsV1::sign(
-        ProviderRailsV1 {
-            chain_genesis_hash: chain_id,
-            provider_key,
-            sequence: 1,
-            issued_at: started,
-            rails: vec![
-                ListedRail {
-                    name: "mpesa-tz".into(),
-                    currency: *b"TZS",
-                    proof: RailProof::OperatorStatement,
-                },
-                ListedRail {
-                    name: "crdb-tz".into(),
-                    currency: *b"TZS",
-                    proof: RailProof::BankStatement,
-                },
-            ],
-        },
-        &keys.secret("provider"),
-    )
-    .map_err(fail("rails"))?;
+    let provider_key_file = lock_key("provider", &keys.secret("provider"))?;
+    show(&ctl(
+        &[
+            "publish-rails",
+            "--chain-genesis",
+            &hex(&chain_id),
+            "--rail",
+            "mpesa-tz:TZS:operator",
+            "--rail",
+            "crdb-tz:TZS:bank",
+            "--daemon",
+            &bind,
+        ],
+        &[("ABSL_PROVIDER_KEY_FILE", provider_key_file.as_path())],
+    )?);
     let rails_path = format!("/v1/providers/{}/rails", hex(&provider_key));
-    api.post(
-        &rails_path,
-        &json!({"record_hex": hex(&rails.encode().map_err(fail("encode rails"))?)}),
-        201,
-    )?;
     let (_, listed) = api.get(&rails_path)?;
     check(
         listed["rails"].as_array().map(Vec::len) == Some(2)
@@ -1071,6 +1189,10 @@ fn run() -> Step<()> {
             && listed["rails"][1]["proof"] == "bank_statement",
         "the provider published its rails, each with the proof it will show the judges",
     )?;
+    let rails_record_hex = listed["record_hex"]
+        .as_str()
+        .ok_or("the service shows no rails record")?
+        .to_owned();
     // From stage two a case goes to registered payers drawn by lot, so other
     // payers must exist.
     let outside: Vec<String> = (1..=OUTSIDE_JUDGE_POOL)
@@ -1141,23 +1263,29 @@ fn run() -> Step<()> {
     }
     // ------------------------------------------------------------------
     step(4, "Operator command, daemon running: abslctl register-pool");
+    // Each key holder signs its seat with abslctl, with its operator key
+    // and its committee key.
     let seats: Vec<SignedCommitteeSeatV1> = operators
         .iter()
         .zip(&committee)
-        .map(|(operator, committee_key)| {
-            SignedCommitteeSeatV1::sign(
-                CommitteeSeatV1 {
-                    chain_genesis_hash: chain_id,
-                    pool_provider_key: provider_key,
-                    operator_key: keys.public(operator),
-                    committee_key: keys.public(committee_key),
-                    class: SeatHolderClass::Provider,
-                    issued_at: started - 30,
-                },
-                &keys.secret(operator),
-                &keys.secret(committee_key),
-            )
-            .map_err(fail("committee seat"))
+        .map(|(operator, committee_key)| -> Step<SignedCommitteeSeatV1> {
+            let operator_file = lock_key(operator, &keys.secret(operator))?;
+            let committee_file = lock_key(committee_key, &keys.secret(committee_key))?;
+            let printed = ctl(
+                &[
+                    "seat",
+                    "--chain-genesis",
+                    &hex(&chain_id),
+                    "--pool-provider-key",
+                    &hex(&provider_key),
+                ],
+                &[
+                    ("ABSL_OPERATOR_KEY_FILE", operator_file.as_path()),
+                    ("ABSL_COMMITTEE_KEY_FILE", committee_file.as_path()),
+                ],
+            )?;
+            SignedCommitteeSeatV1::decode(&decode_hex(printed.trim())?)
+                .map_err(fail("committee seat"))
         })
         .collect::<Step<_>>()?;
     let fee_reserve = required_fee_reserve_sats(PAYOUT_SIZE_MODEL_V1, FEE_CEILING_SAT_PER_VB, 4)
@@ -1624,35 +1752,23 @@ fn run() -> Step<()> {
         200,
     )?;
     let levels = levels["levels"].as_array().ok_or("no fee levels")?.clone();
-    let provider_signatures: Vec<Vec<String>> = levels
+    // A signature by anyone but the provider is refused.
+    let forged: Vec<Vec<String>> = levels
         .iter()
-        .map(|level| -> Step<Vec<String>> {
-            level["sighashes"]
-                .as_array()
-                .ok_or("no sighashes")?
-                .iter()
-                .map(|sighash| -> Step<String> {
-                    let digest: [u8; 32] = decode_hex(sighash.as_str().ok_or("sighash")?)?
-                        .try_into()
-                        .map_err(|_| "a sighash is not 32 bytes".to_owned())?;
-                    Ok(hex(&secp
+        .map(|level| level["sighashes"].as_array().map_or(0, Vec::len))
+        .map(|inputs| {
+            (0..inputs)
+                .map(|_| {
+                    hex(&secp
                         .sign_schnorr_no_aux_rand(
-                            &secp256k1::Message::from_digest(digest),
+                            &secp256k1::Message::from_digest([7; 32]),
                             &Keypair::from_secret_key(&secp, &keys.secret("provider")),
                         )
-                        .serialize()))
+                        .serialize())
                 })
                 .collect()
         })
-        .collect::<Step<_>>()?;
-    // A signature by anyone but the provider is refused.
-    let mut forged = provider_signatures.clone();
-    forged[0][0] = hex(&secp
-        .sign_schnorr_no_aux_rand(
-            &secp256k1::Message::from_digest([7; 32]),
-            &Keypair::from_secret_key(&secp, &keys.secret("provider")),
-        )
-        .serialize());
+        .collect();
     let mut forged_body = presign_body.clone();
     forged_body["signatures_hex"] = json!(forged);
     let (forged_status, _) = api.request(
@@ -1661,17 +1777,29 @@ fn run() -> Step<()> {
         None,
         Some(&forged_body),
     )?;
-    let mut signed_body = presign_body.clone();
-    signed_body["signatures_hex"] = json!(provider_signatures);
-    let presigned = api.post(&format!("{order_path}/refund-presign"), &signed_body, 201)?;
-    let feerates: Vec<u64> = presigned["presigned"]
+    // The provider signs with abslctl, which checks each refund first.
+    show(&ctl(
+        &[
+            "presign-refund",
+            "--pool",
+            &pool_hex,
+            "--order",
+            &hex(&order_id),
+            "--pool-file",
+            &entry_file.display().to_string(),
+            "--salt",
+            &hex(&refund_salt),
+            "--script",
+            &hex(refund_script.as_bytes()),
+            "--daemon",
+            &bind,
+        ],
+        &[("ABSL_PROVIDER_KEY_FILE", provider_key_file.as_path())],
+    )?);
+    let (_, noted) = api.get(&format!("{order_path}/notes"))?;
+    let feerates: Vec<u64> = noted["presigned_feerates"]
         .as_array()
-        .map(|levels| {
-            levels
-                .iter()
-                .filter_map(|level| level["feerate"].as_u64())
-                .collect()
-        })
+        .map(|levels| levels.iter().filter_map(Value::as_u64).collect())
         .unwrap_or_default();
     check(
         forged_status == 422 && feerates == vec![2, 15, 100] && levels.len() == 3,
@@ -1708,11 +1836,32 @@ fn run() -> Step<()> {
         not_an_invoice == 400 && other_amount == 400,
         "the daemon reads the invoice itself: text that is no invoice, and an invoice for another amount than the signed Terms, are refused",
     )?;
-    api.post(
-        &format!("{order_path}/package"),
-        &package_with(invoice(order_sats)?)?,
-        201,
-    )?;
+    // The real package: the provider sends it with abslctl, which binds the
+    // invoice to the accepted order and signs the offer.
+    show(&ctl(
+        &[
+            "send-package",
+            "--pool",
+            &pool_hex,
+            "--order",
+            &hex(&order_id),
+            "--invoice",
+            &invoice(order_sats)?,
+            "--rail",
+            "mpesa-tz",
+            "--currency",
+            "TZS",
+            "--local-amount",
+            "7500000",
+            "--recipient-commitment",
+            &hex(&wanted_recipient),
+            "--parameter-set",
+            &hex(&keys.bytes("parameters")),
+            "--daemon",
+            &bind,
+        ],
+        &[("ABSL_PROVIDER_KEY_FILE", provider_key_file.as_path())],
+    )?);
     let fiat_paid = PoolOrderActionV1::sign(
         chain_id,
         pool_id,
@@ -1789,7 +1938,18 @@ fn run() -> Step<()> {
         8,
         "The provider reports the fiat as paid; the payer says it never arrived and appeals",
     );
-    api.post(&format!("{order_path}/actions"), &fiat_paid, 201)?;
+    show(&ctl(
+        &[
+            "report-paid",
+            "--pool",
+            &pool_hex,
+            "--order",
+            &hex(&order_id),
+            "--daemon",
+            &bind,
+        ],
+        &[("ABSL_PROVIDER_KEY_FILE", provider_key_file.as_path())],
+    )?);
     let appeal = PoolOrderActionV1::sign(
         chain_id,
         pool_id,
@@ -2133,10 +2293,28 @@ fn run() -> Step<()> {
     let provider_statement: &[u8] =
         b"Operator statement: payout to the number in the signed offer, reference QFX81K2";
     let payer_statement: &[u8] = b"My M-Pesa statement shows no deposit for this order";
-    let filed = file(EvidenceParty::Provider, "provider", provider_statement)?;
+    // The provider files with abslctl, which seals the statement to the
+    // round's drawn judges.
+    let statement_file = work_dir.join(format!("absl-daemon-run-{started}-provider-statement.txt"));
+    std::fs::write(&statement_file, provider_statement).map_err(fail("statement file"))?;
+    let filed = ctl(
+        &[
+            "file-statement",
+            "--pool",
+            &pool_hex,
+            "--order",
+            &hex(&order_id),
+            "--statement",
+            &statement_file.display().to_string(),
+            "--daemon",
+            &bind,
+        ],
+        &[("ABSL_PROVIDER_KEY_FILE", provider_key_file.as_path())],
+    )?;
+    show(&filed);
     let (_, waiting) = api.get(&format!("{order_path}/judging"))?;
     check(
-        filed["sealed_to"].as_array().map(Vec::len) == Some(judges.len())
+        filed.contains(&format!("sealed to {} judge(s)", judges.len()))
             && waiting["evidence"]["provider_filed"] == true
             && waiting["evidence"]["payer_filed"] == false,
         "the provider files its statement sealed to the drawn judges; votes still wait for the payer",
@@ -2731,7 +2909,7 @@ fn run() -> Step<()> {
     let back = api
         .wait_for(
             &format!("/v1/pools/{successor_hex}/status"),
-            10 * DAEMON_TICK_SECONDS,
+            30 * DAEMON_TICK_SECONDS,
             |_, status| {
                 status["paused"] == false
                     && status["halted"] == false
@@ -3235,7 +3413,9 @@ fn run() -> Step<()> {
     );
     // The honest check saves every answer it read, so the record can be
     // replayed later with no service, by any checker.
-    let record_file = work_dir.join(format!("absl-daemon-run-{started}-stage-{stage}-record.json"));
+    let record_file = work_dir.join(format!(
+        "absl-daemon-run-{started}-stage-{stage}-record.json"
+    ));
     let check_with = |key: &[u8; 32]| {
         let mut command = Command::new(&abslctl_binary);
         command
@@ -3248,7 +3428,8 @@ fn run() -> Step<()> {
         if *key == sequencer_key {
             command.arg("--record").arg(&record_file);
         }
-        command.output()
+        command
+            .output()
             .map_err(|error| format!("could not run {}: {error}", abslctl_binary.display()))
     };
     let checked = check_with(&sequencer_key)?;
@@ -4152,11 +4333,7 @@ fn run() -> Step<()> {
     .map_err(fail("carried order intent"))?;
     let carried_intent_hex = hex(&carried_intent.encode().map_err(fail("encode intent"))?);
     // The provider's rails list, as it published it at the first service.
-    api2.post(
-        &rails_path,
-        &json!({"record_hex": hex(&rails.encode().map_err(fail("encode rails"))?)}),
-        201,
-    )?;
+    api2.post(&rails_path, &json!({"record_hex": rails_record_hex}), 201)?;
     api2.post(
         "/v1/intents",
         &json!({"record_hex": carried_intent_hex}),
@@ -4609,13 +4786,15 @@ fn run() -> Step<()> {
     let full_id: [u8; 32] = decode_hex(&full_hex)?
         .try_into()
         .map_err(|_| "the pool id is not 32 bytes".to_owned())?;
-    let (exit_code, exit) = api3.post_signed(
-        &format!("{full_path}/exit"),
-        &json!({}),
-        &keys.secret("provider"),
-    )?;
+    let standby_service = format!("https://{standby_bind}");
+    let provider_key_file = lock_key("provider", &keys.secret("provider"))?;
+    show(&ctl(
+        &["leave", "--pool", &full_hex, "--daemon", &standby_service],
+        &[("ABSL_PROVIDER_KEY_FILE", provider_key_file.as_path())],
+    )?);
+    let (exit_code, exit) = api3.get(&format!("{full_path}/exit"))?;
     check(
-        exit_code == 201 && exit["release_after"].is_u64(),
+        exit_code == 200 && exit["release_after"].is_u64(),
         "the provider asked to leave; payers have the appeal window (one minute in this run, three weeks for real)",
     )?;
     let third_at = unix_now();
@@ -4661,26 +4840,43 @@ fn run() -> Step<()> {
     println!("        waiting {wait} seconds for the appeal window to close...");
     std::thread::sleep(Duration::from_secs(wait));
     let release_txid_shown = if stage == 3 {
-        let (release_code, opened) =
-            api3.post_signed(&release_route, &release_body, &keys.secret("provider"))?;
-        if release_code != 201 {
-            return Err(format!(
-                "the release was not opened: {release_code} {opened}\ndaemon log:\n{}",
-                daemon3.log_tail()
-            ));
-        }
+        // The provider opens the release with abslctl, which checks it and
+        // signs; then each key holder checks and signs with abslctl.
+        let payout_hex = hex(provider_script.as_bytes());
+        let release_args = |command: &'static str| -> Vec<String> {
+            [
+                command,
+                "--pool",
+                &full_hex,
+                "--pool-file",
+                &entry_file.display().to_string(),
+                "--payout-script",
+                &payout_hex,
+                "--daemon",
+                &standby_service,
+            ]
+            .iter()
+            .map(|arg| (*arg).to_owned())
+            .collect()
+        };
+        let run_release =
+            |command: &'static str, extra: &[&str], keys: &[(&str, &Path)]| -> Step<String> {
+                let mut args = release_args(command);
+                args.extend(extra.iter().map(|arg| (*arg).to_owned()));
+                let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
+                ctl(&borrowed, keys)
+            };
+        show(&run_release(
+            "release",
+            &[],
+            &[("ABSL_PROVIDER_KEY_FILE", provider_key_file.as_path())],
+        )?);
+        let (_, opened) = api3.get(&format!("{full_path}/exit"))?;
         let release = &opened["release"];
-        let release_sighashes: Vec<[u8; 32]> = release["sighashes"]
+        let release_sighashes = release["sighashes"]
             .as_array()
             .ok_or("no release sighashes")?
-            .iter()
-            .map(|sighash| {
-                decode_hex(sighash.as_str().unwrap_or_default())
-                    .ok()
-                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-                    .ok_or("a release sighash is not 32 bytes".to_owned())
-            })
-            .collect::<Step<_>>()?;
+            .clone();
         let released_sats = release["released_sats"]
             .as_u64()
             .ok_or("no released sats")?;
@@ -4694,44 +4890,33 @@ fn run() -> Step<()> {
                 sats(released_sats)
             ),
         )?;
-        let sign_release_with = |label: &str, release_sighashes: &[[u8; 32]]| -> Step<Value> {
-            let keypair = Keypair::from_secret_key(&secp, &keys.secret(label));
-            let signatures: Vec<String> = release_sighashes
-                .iter()
-                .map(|sighash| {
-                    hex(&secp
-                        .sign_schnorr_no_aux_rand(
-                            &secp256k1::Message::from_digest(*sighash),
-                            &keypair,
-                        )
-                        .serialize())
-                })
-                .collect();
-            api3.post(
-                &format!("{full_path}/exit/signatures"),
-                &json!({
-                    "committee_key_hex": hex(&keys.public(label)),
-                    "signatures_hex": signatures,
-                }),
-                202,
+        let key_holder_signs = |label: &str| -> Step<String> {
+            let committee_key_file = lock_key(label, &keys.secret(label))?;
+            run_release(
+                "sign-release",
+                &[],
+                &[("ABSL_COMMITTEE_KEY_FILE", committee_key_file.as_path())],
             )
         };
-        let sign_release = |label: &str| sign_release_with(label, &release_sighashes);
-        let mut signed_release = Value::Null;
-        for label in &committee[..threshold] {
-            signed_release = sign_release(label)?;
+        for label in &committee[..threshold - 1] {
+            key_holder_signs(label)?;
         }
+        let (_, short) = api3.get(&format!("{full_path}/exit"))?;
         check(
-            signed_release["release"]["complete"] == false,
+            short["release"]["complete"] == false,
             &format!(
-                "{} key holders alone cannot release the notes: the provider must sign too",
-                count(threshold)
+                "the provider and {} key holders are not enough to release the notes",
+                count(threshold - 1)
             ),
         )?;
-        let signed_release = sign_release("provider")?;
+        show(&key_holder_signs(&committee[threshold - 1])?);
+        let (_, signed_release) = api3.get(&format!("{full_path}/exit"))?;
         check(
             signed_release["release"]["complete"] == true,
-            "with the provider's signature the release is complete",
+            &format!(
+                "with {} key holders (abslctl sign-release) the release is complete; each checked it first",
+                count(threshold)
+            ),
         )?;
         let release_txid_shown = signed_release["release"]["txid"]
             .as_str()
@@ -4793,25 +4978,15 @@ fn run() -> Step<()> {
                 "the release sat in no block, so the daemon put out the same release at a higher fee: {release_fee} -> {bumped_fee} sats"
             ),
         )?;
-        let bumped_sighashes: Vec<[u8; 32]> = bumped_release["sighashes"]
-            .as_array()
-            .ok_or("no release sighashes")?
-            .iter()
-            .map(|sighash| {
-                decode_hex(sighash.as_str().unwrap_or_default())
-                    .ok()
-                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-                    .ok_or("a release sighash is not 32 bytes".to_owned())
-            })
-            .collect::<Step<_>>()?;
-        let mut resigned = Value::Null;
-        for label in committee[..threshold]
-            .iter()
-            .map(String::as_str)
-            .chain(["provider"])
-        {
-            resigned = sign_release_with(label, &bumped_sighashes)?;
+        for label in &committee[..threshold] {
+            key_holder_signs(label)?;
         }
+        run_release(
+            "sign-release",
+            &["--as-provider"],
+            &[("ABSL_PROVIDER_KEY_FILE", provider_key_file.as_path())],
+        )?;
+        let (_, resigned) = api3.get(&format!("{full_path}/exit"))?;
         check(
             resigned["release"]["complete"] == true,
             "the provider and the key holders sign the replacement release",

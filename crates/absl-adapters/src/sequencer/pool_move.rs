@@ -186,8 +186,10 @@ impl SqliteSequencerStore {
         }
         let pool = notes::pool_notes(&transaction, head)?
             .ok_or(SequencerStoreError::PoolNotHeldAsNotes)?;
-        let from = CommitteeStage::for_key_holders(pool.key_holders).ok_or(SequencerStoreError::InvalidExitRelease)?;
-        let to = CommitteeStage::for_key_holders(target.key_holders).ok_or(SequencerStoreError::InvalidExitRelease)?;
+        let from = CommitteeStage::for_key_holders(pool.key_holders)
+            .ok_or(SequencerStoreError::InvalidExitRelease)?;
+        let to = CommitteeStage::for_key_holders(target.key_holders)
+            .ok_or(SequencerStoreError::InvalidExitRelease)?;
         let target_script = ScriptBuf::from_bytes(target.script_pubkey.clone());
         let new_collateral = target
             .note_sats
@@ -242,7 +244,9 @@ impl SqliteSequencerStore {
         let change_script = change_script_pubkey.map(ScriptBuf::from_bytes);
         if change > 0
             && (change < minimum_output_sats.max(1)
-                || change_script.as_ref().is_none_or(|script| script.is_empty()))
+                || change_script
+                    .as_ref()
+                    .is_none_or(|script| script.is_empty()))
         {
             return Err(SequencerStoreError::InvalidExitRelease);
         }

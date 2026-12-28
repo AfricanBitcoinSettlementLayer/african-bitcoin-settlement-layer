@@ -1402,11 +1402,15 @@ pub fn check_pool_on(
             committee_keys: keys("committee_keys")?,
         };
         if profile.provider_key != registered.provider_key {
-            return Err("the collateral's provider key is not the registered provider's".to_owned());
+            return Err(
+                "the collateral's provider key is not the registered provider's".to_owned(),
+            );
         }
         let profile_keys: BTreeSet<[u8; 32]> = profile.committee_keys.iter().copied().collect();
         if !committee_keys.is_empty() && profile_keys != committee_keys {
-            return Err("the collateral's committee keys are not the seats' committee keys".to_owned());
+            return Err(
+                "the collateral's committee keys are not the seats' committee keys".to_owned(),
+            );
         }
         let validated = profile
             .validate()
@@ -1417,7 +1421,9 @@ pub fn check_pool_on(
         )
         .map_err(|_| "the collateral's script cannot be rebuilt")?;
         if descriptors.c.descriptor_hash != registered.collateral_policy_hash {
-            return Err("the collateral's script is not the one the registration commits to".to_owned());
+            return Err(
+                "the collateral's script is not the one the registration commits to".to_owned(),
+            );
         }
         let mut outpoints = Vec::new();
         let mut shown = Vec::new();
@@ -1441,7 +1447,9 @@ pub fn check_pool_on(
             .map_err(|_| "the collateral's coins cannot be committed to")?
             != registered.outpoint_set_commitment
         {
-            return Err("the collateral's coins are not the ones the registration commits to".to_owned());
+            return Err(
+                "the collateral's coins are not the ones the registration commits to".to_owned(),
+            );
         }
         if let Some(chain) = chain {
             let minimum = collateral

@@ -35,7 +35,7 @@ const NOTES_DUE_EXIT: i32 = 2;
 const NOTES_STOPPED_EXIT: i32 = 3;
 
 /// Every value given after `name`, in order.
-fn flags<'a>(arguments: &'a [String], name: &str) -> Vec<&'a str> {
+pub(crate) fn flags<'a>(arguments: &'a [String], name: &str) -> Vec<&'a str> {
     arguments
         .windows(2)
         .filter(|pair| pair[0] == name)
@@ -43,19 +43,19 @@ fn flags<'a>(arguments: &'a [String], name: &str) -> Vec<&'a str> {
         .collect()
 }
 
-fn fixed32(text: &str, what: &str) -> Result<[u8; 32], String> {
+pub(crate) fn fixed32(text: &str, what: &str) -> Result<[u8; 32], String> {
     decode_hex(text.trim())
         .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
         .ok_or_else(|| format!("{what} must be 64 hex characters"))
 }
 
-fn public_key(secret: &SecretKey) -> [u8; 32] {
+pub(crate) fn public_key(secret: &SecretKey) -> [u8; 32] {
     secp256k1::XOnlyPublicKey::from_keypair(&Keypair::from_secret_key(&Secp256k1::new(), secret))
         .0
         .serialize()
 }
 
-fn sign(secret: &SecretKey, sighash: [u8; 32]) -> [u8; 64] {
+pub(crate) fn sign(secret: &SecretKey, sighash: [u8; 32]) -> [u8; 64] {
     let secp = Secp256k1::new();
     secp.sign_schnorr_no_aux_rand(
         &Message::from_digest(sighash),
@@ -66,7 +66,7 @@ fn sign(secret: &SecretKey, sighash: [u8; 32]) -> [u8; 64] {
 
 /// A POST signed with `secret`, the way the service checks a provider's
 /// request.
-fn post_signed(
+pub(crate) fn post_signed(
     daemon: &str,
     path: &str,
     body: &Value,
@@ -89,7 +89,7 @@ fn post_signed(
     )
 }
 
-fn refused(status: u16, answer: &Value) -> String {
+pub(crate) fn refused(status: u16, answer: &Value) -> String {
     format!(
         "the service refused (HTTP {status}): {}",
         answer
@@ -101,13 +101,13 @@ fn refused(status: u16, answer: &Value) -> String {
 
 /// What a signer needs to know about its pool, rebuilt from the pool's
 /// entry file rather than taken from the service.
-struct Pool {
-    provider_key: [u8; 32],
-    committee_keys: Vec<[u8; 32]>,
-    script: ScriptBuf,
+pub(crate) struct Pool {
+    pub(crate) provider_key: [u8; 32],
+    pub(crate) committee_keys: Vec<[u8; 32]>,
+    pub(crate) script: ScriptBuf,
     /// The leaf every cooperative spend uses: the provider and the key
     /// holders' threshold.
-    leaf: CompiledTaprootLeaf,
+    pub(crate) leaf: CompiledTaprootLeaf,
 }
 
 fn key_profile(
@@ -124,7 +124,7 @@ fn key_profile(
     }
 }
 
-fn load_pool(path: &str) -> Result<Pool, String> {
+pub(crate) fn load_pool(path: &str) -> Result<Pool, String> {
     let raw =
         std::fs::read_to_string(path).map_err(|error| format!("cannot read {path}: {error}"))?;
     let parsed: Value =
@@ -187,7 +187,7 @@ fn load_pool(path: &str) -> Result<Pool, String> {
     })
 }
 
-fn raw_transaction(answer: &Value) -> Result<Transaction, String> {
+pub(crate) fn raw_transaction(answer: &Value) -> Result<Transaction, String> {
     let raw = answer["raw_transaction_hex"]
         .as_str()
         .and_then(decode_hex)
@@ -197,6 +197,40 @@ fn raw_transaction(answer: &Value) -> Result<Transaction, String> {
 
 // ---------------------------------------------------------------------------
 // pool-entry
+
+/// A transaction with no inputs and twenty equal outputs to the pool's
+/// script, for a wallet to fund. Written in the legacy form: a transaction
+/// with no inputs cannot be read unambiguously in the segwit form.
+fn unfunded_notes_transaction(script_hex: &str, pool_sats: &str) -> Result<(String, u64), String> {
+    use miniscript::bitcoin::consensus::Encodable;
+    let sats: u64 = pool_sats
+        .parse()
+        .map_err(|_| "--pool-sats must be a number of sats")?;
+    if sats == 0 || sats % 20 != 0 {
+        return Err(
+            "--pool-sats must be a whole number of sats that divides into twenty equal notes"
+                .to_owned(),
+        );
+    }
+    let script =
+        ScriptBuf::from_bytes(decode_hex(script_hex).ok_or("the pool's script is not hex")?);
+    let outputs: Vec<TxOut> = (0..20)
+        .map(|_| TxOut {
+            value: Amount::from_sat(sats / 20),
+            script_pubkey: script.clone(),
+        })
+        .collect();
+    let mut bytes = Vec::new();
+    let encode = |bytes: &mut Vec<u8>| -> std::io::Result<()> {
+        2_i32.consensus_encode(bytes)?;
+        Vec::<miniscript::bitcoin::TxIn>::new().consensus_encode(bytes)?;
+        outputs.consensus_encode(bytes)?;
+        0_u32.consensus_encode(bytes)?;
+        Ok(())
+    };
+    encode(&mut bytes).map_err(|_| "cannot write the transaction")?;
+    Ok((hex(&bytes), sats / 20))
+}
 
 pub fn pool_entry_command(arguments: &[String]) -> Result<(), String> {
     refuse_unknown(
@@ -210,6 +244,7 @@ pub fn pool_entry_command(arguments: &[String]) -> Result<(), String> {
             "--funding-tx",
             "--seats",
             "--out",
+            "--pool-sats",
         ],
     )?;
     let provider_key = fixed32(
@@ -248,6 +283,18 @@ pub fn pool_entry_command(arguments: &[String]) -> Result<(), String> {
         println!("Fund the address with one transaction of twenty equal outputs (the notes),");
         println!("each one twentieth of the stage's size. Then run this command again with");
         println!("the same keys, --nums-tweak and --funding-tx <raw transaction hex>.");
+        if let Some(sats) = flag(arguments, "--pool-sats")? {
+            let unfunded = unfunded_notes_transaction(&descriptor.script_pubkey_hex, sats)?;
+            println!();
+            println!(
+                "Twenty notes of {} sats, with no inputs yet. Your wallet adds",
+                unfunded.1
+            );
+            println!("the inputs and change, signs and sends it:");
+            println!("  bitcoin-cli fundrawtransaction {}", unfunded.0);
+            println!("  bitcoin-cli signrawtransactionwithwallet <hex from fundrawtransaction>");
+            println!("  bitcoin-cli sendrawtransaction <hex from signrawtransactionwithwallet>");
+        }
         return Ok(());
     };
     let chain_genesis = fixed32(
@@ -831,4 +878,26 @@ pub fn sign_top_up_command(arguments: &[String]) -> Result<(), String> {
         top_up["signatures_needed"]
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unfunded_notes_transaction;
+
+    #[test]
+    fn the_funding_transaction_has_twenty_equal_notes_and_no_inputs() {
+        let script = format!("5120{}", "3e".repeat(32));
+        let (text, note) = unfunded_notes_transaction(&script, "1000000").unwrap();
+        assert_eq!(note, 50_000);
+        let bytes = crate::decode_hex(&text).unwrap();
+        // version, no inputs, twenty outputs of 8 + 1 + 34 bytes, locktime
+        assert_eq!(bytes.len(), 4 + 1 + 1 + 20 * 43 + 4);
+        assert_eq!(&bytes[..6], &[2, 0, 0, 0, 0, 20]);
+        for output in bytes[6..bytes.len() - 4].chunks(43) {
+            assert_eq!(u64::from_le_bytes(output[..8].try_into().unwrap()), 50_000);
+            assert_eq!(crate::hex(&output[9..]), script);
+        }
+        assert!(unfunded_notes_transaction(&script, "1000001").is_err());
+        assert!(unfunded_notes_transaction(&script, "0").is_err());
+    }
 }

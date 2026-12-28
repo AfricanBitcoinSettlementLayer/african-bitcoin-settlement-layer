@@ -263,7 +263,13 @@ fn fetch_carry(
         encode_hex(standby_key),
         encode_hex(&signature)
     );
-    let (code, answer) = http_with("GET", active, &format!("/v1/pools/{pool}/carry"), "", &header)?;
+    let (code, answer) = http_with(
+        "GET",
+        active,
+        &format!("/v1/pools/{pool}/carry"),
+        "",
+        &header,
+    )?;
     if code != 200 {
         return Err(format!("the open orders answered {code}"));
     }
@@ -499,16 +505,19 @@ fn standby_round(
                     // The copy of the open orders is read after the head, so
                     // its head is the newest the active service signed.
                     let pool = copy.latest_pool.clone().unwrap_or_default();
-                    match fetch_carry(&config.active, &pool, signing_key, &store.sequencer_key())
-                    {
+                    match fetch_carry(&config.active, &pool, signing_key, &store.sequencer_key()) {
                         Ok(snapshot) => {
                             copy.last_head_hash = snapshot.head_hash;
                             if let Err(error) = store.store_carry_snapshot(&snapshot, now) {
-                                eprintln!("standby: could not keep the open orders of pool {pool}: {error}");
+                                eprintln!(
+                                    "standby: could not keep the open orders of pool {pool}: {error}"
+                                );
                             }
                         }
                         Err(reason) => {
-                            eprintln!("standby: could not copy the open orders of pool {pool}: {reason}");
+                            eprintln!(
+                                "standby: could not copy the open orders of pool {pool}: {reason}"
+                            );
                         }
                     }
                 }

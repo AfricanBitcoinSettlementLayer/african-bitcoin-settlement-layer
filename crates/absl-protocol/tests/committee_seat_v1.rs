@@ -226,3 +226,17 @@ fn seat_rejects_the_pools_own_provider_shared_keys_and_bad_bytes() {
         Err(ProtocolError::WrongLength)
     );
 }
+
+#[test]
+fn admission_signed_in_two_steps_is_the_same_record() {
+    let record = admission();
+    let half = record.provider_signature(&secret(20)).unwrap();
+    let joined = SignedProviderAdmissionV1::countersign(record.clone(), half, &secret(21)).unwrap();
+    let at_once =
+        SignedProviderAdmissionV1::sign(record.clone(), &secret(20), &secret(21)).unwrap();
+    assert_eq!(joined.encode().unwrap(), at_once.encode().unwrap());
+    // The provider's half must be the provider's, and the registrar must be the record's.
+    assert!(record.provider_signature(&secret(21)).is_err());
+    assert!(SignedProviderAdmissionV1::countersign(record.clone(), [7; 64], &secret(21)).is_err());
+    assert!(SignedProviderAdmissionV1::countersign(record, half, &secret(22)).is_err());
+}

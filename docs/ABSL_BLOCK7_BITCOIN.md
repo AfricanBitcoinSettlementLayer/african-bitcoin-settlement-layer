@@ -39,7 +39,7 @@ Every signer (provider commands, key holders' renewal and top-up commands, the c
 
 ## Open
 
-- Key holders have no checking command for refunds, releases and moves ([audit pack](audit/README.md), section 8).
+- Key holders have no checking command for refunds and moves ([audit pack](audit/README.md), section 8); releases have `sign-release`.
 - A refund already at 100 sat/vB cannot go higher; a stuck top-up or move is sped up only by the provider spending its change.
 - Reorgs deeper than 24 blocks are not seen as reorgs.
 - Both nodes have only been run by one person.

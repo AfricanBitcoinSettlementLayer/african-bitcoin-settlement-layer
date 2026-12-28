@@ -66,6 +66,29 @@ bitcoin-cli -datadir=$HOME/absl-signet/node1 -rpcclienttimeout=0 \
 Signet blocks need real proof of work, so mining takes a second or two per
 block and `generatetoaddress` needs the large last argument (its try limit).
 
+### Start a fresh Signet
+
+Each run mines a few hundred blocks within minutes, so every 2,016 blocks
+Signet raises the difficulty, by up to four times. After a few thousand
+blocks, mining slows to many seconds a block and the run fails with
+"mined no block" or "did not both reach block". Then start the chain again
+from block 0. The old chain is moved aside, not deleted:
+
+```
+bitcoin-cli -datadir=$HOME/absl-signet/node1 stop
+bitcoin-cli -datadir=$HOME/absl-signet/node2 stop
+sleep 10
+mv ~/absl-signet/node1/signet ~/absl-signet/node1/signet-old-$(date +%s)
+mv ~/absl-signet/node2/signet ~/absl-signet/node2/signet-old-$(date +%s)
+bitcoind -datadir=$HOME/absl-signet/node1 -daemon
+bitcoind -datadir=$HOME/absl-signet/node2 -daemon
+sleep 10
+bitcoin-cli -datadir=$HOME/absl-signet/node1 createwallet test
+bitcoin-cli -datadir=$HOME/absl-signet/node1 -rpcclienttimeout=0 \
+  generatetoaddress 110 \
+  $(bitcoin-cli -datadir=$HOME/absl-signet/node1 getnewaddress) 2000000000
+```
+
 ## Run
 
 ```

@@ -71,6 +71,8 @@ Neither means safe for real money.
 | A second checker | `clients/absl-verify-ts`: a TypeScript checker written from the specs, sharing no code with the Rust. It reads every record format, checks every signature and replays a whole pool like `abslctl check-pool`. It agrees with the Rust on every test file and every saved pool. It does not ask Bitcoin; the Rust checker does that. | Tests (27 December 2026) |
 | Saved pool records | `abslctl check-pool --record <new file>` saves every answer a passed check read, so the pool can be checked again with no service, by either checker. Each Signet run saves one; a stage-three record with its full judging log is a test file. | Stand-in nodes, stage 3 (27 December 2026) |
 | Payer SDK | `clients/absl-payer-ts`: everything a payer's wallet signs, checks and seals for an order, from registering to a refund, and voting when drawn as a judge. Before paying it checks the pool, the block, the provider's binding, the invoice and the offer, and signs nothing if one fails. Everything it signs or seals is byte for byte what the Rust makes (`spec/vectors/payer-v1`). | Tests; not yet against a running service (27 December 2026) |
+| Provider commands | `abslctl provider-admission` and `admit-provider`, `publish-rails`, `seat`, `presign-refund`, `send-package`, `report-paid`, `file-statement`, `leave`, `release` and `sign-release`. Each command that signs checks first: a refund must spend only the order's notes and pay the payer's committed script the full amount; a package is checked as the payer's wallet will check it; a release must take every free note to the provider's own script at the stated fee. The Signet run now uses them. | Stand-in nodes, stages 1 and 3 (27 December 2026) |
+| Provider guide | `docs/provider-first-pool.md`: from keys to a running pool, and what a provider does while it runs, with the command for each step. `abslctl pool-entry --pool-sats` now also prints the twenty-note funding transaction for a wallet to fund. | 27 December 2026 |
 | Audit pack | `docs/audit/README.md`: what to review, every way a sat can leave the collateral, the threats, and what ABSL does not protect. | 27 December 2026 |
 
 How to repeat the Signet runs: [`docs/ABSL_SIGNET_LIVE_RUN.md`](docs/ABSL_SIGNET_LIVE_RUN.md). Every rule as the code enforces it: [`spec/ABSL_IMPLEMENTED_RULEBOOK.md`](spec/ABSL_IMPLEMENTED_RULEBOOK.md).
@@ -87,13 +89,13 @@ Written up in [`docs/ABSL_DESIGN_NOTES_2026-12-16.md`](docs/ABSL_DESIGN_NOTES_20
 
 ### Next
 
-1. **A guide for a provider's first pool.**
+1. **The Signet run of the provider commands**, stages 1 and 3.
 2. **Lightning:** LNURL-pay with LUD-21 verify, and a real Lightning node in the Signet run.
-3. **Checking commands for key holders** on refunds, releases and moves.
+3. **Checking commands for key holders** on refunds and moves, and a provider command for moving up a stage. Releases have one (`sign-release`).
 
 ### Known gaps in what is built
 
-- **Key holders sign refunds, releases and moves without a checking command.** Renewals and top-ups have one (`sign-renewal`, `sign-top-up`); for these three, key holders sign the sighashes the service shows. The provider's signature is still needed on every spend. See `docs/audit/README.md`, section 8.
+- **Key holders sign refunds and moves without a checking command.** Renewals, top-ups and releases have one (`sign-renewal`, `sign-top-up`, `sign-release`); for refunds and moves, key holders sign the sighashes the service shows. The provider's signature is still needed on every spend. See `docs/audit/README.md`, section 8.
 - **Judge lists:** a payer left off a list is protected only if it looks for itself and tells a key holder before the draw. Who is one business, and a suspension, rest on the registrar's word.
 - **Heads:** the judging log is pinned by the key holders in the blocks they sign, not in the sequencer's head; a countersignature carries no time of its own.
 - **The checker and old pools.** For a pool whose coins have moved on, the checker sends you to the successor; it does not trace the spend between them.
@@ -106,7 +108,7 @@ Written up in [`docs/ABSL_DESIGN_NOTES_2026-12-16.md`](docs/ABSL_DESIGN_NOTES_20
 
 - **Lightning.** Invoices are read and a payment can be proven by its preimage, but no real Lightning node is connected: in the runs, the run itself plays the provider's node. LNURL-pay with LUD-21 verify is not built.
 - **Security of the service, the rest.** TLS, request limits, backups and a typed passphrase are built. Backups are by command; nothing takes them on a schedule or keeps them elsewhere.
-- **A provider SDK.** The checker and the payer SDK are built; nothing yet for providers outside the Rust commands.
+- **Moving up a stage** has no provider command yet; only the Signet run does it.
 - **Testing with real payers and providers,** then **an outside audit,** then a capped pilot. No real funds before the audit and the pilot decision.
 
 ## What ABSL cannot prove

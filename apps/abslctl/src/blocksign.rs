@@ -843,7 +843,13 @@ pub fn sign_blocks_command(arguments: &[String]) -> Result<(), String> {
             .collect();
         for pool in earlier {
             if !matches!(
-                request("GET", &service, &format!("/v1/pools/{pool}/proposal"), &[], ""),
+                request(
+                    "GET",
+                    &service,
+                    &format!("/v1/pools/{pool}/proposal"),
+                    &[],
+                    ""
+                ),
                 Ok((200, _))
             ) {
                 continue;

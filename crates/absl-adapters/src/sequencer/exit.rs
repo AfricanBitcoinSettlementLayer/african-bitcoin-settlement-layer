@@ -154,18 +154,20 @@ pub(super) fn exit_of(
                 {
                     // A move: the notes' witnesses, then the provider's own
                     // for its coins, once it has sent them all.
-                    Some(found) => super::pool_move::move_witnesses(connection, &found)?
-                        .and_then(|witnesses| {
+                    Some(found) => super::pool_move::move_witnesses(connection, &found)?.and_then(
+                        |witnesses| {
                             let mut signed = transaction.clone();
                             for (input, signatures) in signed.input.iter_mut().zip(&per_input) {
-                                input.witness =
-                                    crate::bitcoin_tx::committee_spend_witness(&pool.leaf, signatures)?;
+                                input.witness = crate::bitcoin_tx::committee_spend_witness(
+                                    &pool.leaf, signatures,
+                                )?;
                             }
                             for (index, witness) in witnesses {
                                 signed.input.get_mut(index)?.witness = witness;
                             }
                             Some(serialize(&signed))
-                        }),
+                        },
+                    ),
                     None => assemble_note_refund(&transaction, &pool.leaf, &per_input)
                         .map(|tx| serialize(&tx)),
                 }
@@ -308,8 +310,14 @@ impl SqliteSequencerStore {
             .lock()
             .map_err(|_| SequencerStoreError::LockPoisoned)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let status =
-            open_exit_release_in(&transaction, &self.sequencer_key, pool_id, payout_script, feerate, now)?;
+        let status = open_exit_release_in(
+            &transaction,
+            &self.sequencer_key,
+            pool_id,
+            payout_script,
+            feerate,
+            now,
+        )?;
         transaction.commit()?;
         Ok(status)
     }
@@ -448,8 +456,7 @@ pub(super) fn open_exit_release_in(
     now: u64,
 ) -> Result<ExitStatus, SequencerStoreError> {
     super::faults::refuse_if_handed_over(&transaction, pool_id, sequencer_key)?;
-    let status =
-        exit_of(&transaction, pool_id)?.ok_or(SequencerStoreError::ExitNotRequested)?;
+    let status = exit_of(&transaction, pool_id)?.ok_or(SequencerStoreError::ExitNotRequested)?;
     if status.release.is_some() {
         return Ok(status);
     }
@@ -460,8 +467,8 @@ pub(super) fn open_exit_release_in(
     if anything_open(&transaction, head, sequencer_key)? {
         return Err(SequencerStoreError::ExitBlockedByOpenItems);
     }
-    let pool = notes::pool_notes(&transaction, head)?
-        .ok_or(SequencerStoreError::PoolNotHeldAsNotes)?;
+    let pool =
+        notes::pool_notes(&transaction, head)?.ok_or(SequencerStoreError::PoolNotHeldAsNotes)?;
     if payout_script.is_empty() || payout_script.len() > 34 || feerate == 0 {
         return Err(SequencerStoreError::InvalidExitRelease);
     }

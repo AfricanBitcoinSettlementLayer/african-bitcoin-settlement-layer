@@ -30,10 +30,11 @@ fn roots(ca_file: Option<&std::path::Path>) -> Result<rustls::RootCertStore, Str
         .or_else(|| std::env::var("ABSL_TLS_CA_FILE").ok());
     match named {
         Some(path) => {
-            let pem = std::fs::read(&path).map_err(|error| format!("cannot read {path}: {error}"))?;
+            let pem =
+                std::fs::read(&path).map_err(|error| format!("cannot read {path}: {error}"))?;
             for certificate in rustls_pemfile::certs(&mut pem.as_slice()) {
-                let certificate =
-                    certificate.map_err(|error| format!("{path} is not a PEM certificate: {error}"))?;
+                let certificate = certificate
+                    .map_err(|error| format!("{path} is not a PEM certificate: {error}"))?;
                 roots
                     .add(certificate)
                     .map_err(|error| format!("{path}: {error}"))?;
@@ -108,7 +109,8 @@ pub fn exchange_trusting(
         // A service may close without a TLS close_notify; what came is kept.
         match tls_stream.read_to_end(&mut answer) {
             Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof && !answer.is_empty() => {}
+            Err(error)
+                if error.kind() == std::io::ErrorKind::UnexpectedEof && !answer.is_empty() => {}
             Err(error) => return Err(format!("no answer from the service over TLS: {error}")),
         }
     } else {

@@ -41,6 +41,6 @@ The service checks every pool on two Bitcoin Core nodes, which must agree, and c
 ## Limits
 
 - The key holders' threshold together with the provider can sign anything the script allows. That is the trust placed in them.
-- Key holders have checking commands for renewals and top-ups, but not yet for refunds, releases and moves ([audit pack](../audit/README.md), section 8).
+- Key holders have checking commands for renewals, top-ups and releases, but not yet for refunds and moves ([audit pack](../audit/README.md), section 8).
 - A refund already at 100 sat/vB cannot go higher; a reorg deeper than 24 blocks is not seen as one.
 - Bitcoin cannot see whether local money was delivered. It enforces only the script.
