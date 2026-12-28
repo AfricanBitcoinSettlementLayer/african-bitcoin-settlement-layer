@@ -24,17 +24,16 @@
 | 6 | An honest case record | Built and run on Signet, stages 1 and 3 |
 | 7 | Bitcoin collateral | Built and run on Signet: refunds, top-ups, renewals, releases, moves, fee bumps, reorgs |
 | 8 | Second implementation and SDK | TypeScript checker and payer SDK built and tested; provider commands in `abslctl`; an outside implementation not started |
-| 9 | Security and operations | TLS, request limits, signed requests, locked keys, backups, watchdog, standbys and faults built; audit pack written; checking commands for key holders on refunds and moves, and backups kept off the machine, still to do |
+| 9 | Security and operations | TLS, request limits, signed requests, locked keys, backups, watchdog, standbys and faults built; audit pack written; checking commands for key holders on every spend built; backups kept off the machine still to do |
 | 10 | Testnet and pilot | Signet done; Lightning, testing with real payers and providers, the outside audit and a capped pilot to come |
 
 ## Next, in order
 
-1. **The Signet run of the provider commands** ([provider guide](provider-first-pool.md)), stages 1 and 3.
-2. **Lightning.** Each provider gives an LNURL-pay link with LUD-21 verify; the preimage stays the proof in a dispute. A real Lightning node (LND) in the Signet run.
-3. **Checking commands for key holders** on refunds and moves (releases have one), and a provider command for moving up a stage.
-4. **Testing with real payers and providers** on test networks.
-5. **An outside audit**, starting from the [audit pack](audit/README.md).
-6. **A small pilot with a low cap.** No real funds before the audit and the pilot decision.
+1. **Lightning.** Each provider gives an LNURL-pay link with LUD-21 verify; the preimage stays the proof in a dispute. A real Lightning node (LND) in the Signet run.
+2. **Open testing:** others run the [sandbox](ABSL_SIGNET_LIVE_RUN.md#the-sandbox) and the Signet run, try to break them and report what they find.
+3. **Grants**, with tested code in hand, mainly for the outside audit.
+4. **An outside audit**, starting from the [audit pack](audit/README.md).
+5. **A small pilot with a low cap.** No real funds before the audit and the pilot decision.
 
 ## Decided and left for later
 

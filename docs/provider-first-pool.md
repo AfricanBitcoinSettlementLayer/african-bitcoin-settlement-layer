@@ -99,7 +99,7 @@ The sequencer's operator registers it while the service runs:
 abslctl register-pool --pool pool.json --fee-reserve 166400 --daemon <service>
 ```
 
-The service checks the seats and the collateral on both of its Bitcoin nodes, signs the registration and starts watching the pool. The fee reserve is the part of the collateral kept for refund fees; the Signet runs use 166,400 sats.
+The service checks the seats and the collateral on both of its Bitcoin nodes, signs the registration and starts watching the pool. The fee reserve is a part of the collateral kept back from the order limits, as a buffer for your own spends; refunds pay their fee from the order's own notes. The Signet runs use 166,400 sats.
 
 Check it yourself, with a Bitcoin node of your own if you have one:
 
@@ -151,7 +151,12 @@ If a payer appeals, **you file your statement** (the operator's or bank's record
 abslctl file-statement --pool <pool id> --order <order id> --statement statement.txt --daemon <service>
 ```
 
-If the judges rule for a refund, it is paid from the notes with the refund you signed in advance; you sign nothing more.
+If the judges rule for a refund, it is paid from the notes with the refund you signed in advance; you sign nothing more. Each key holder checks it before signing: that the judges decided a full refund, that it pays the script the payer committed to in the order a block accepted, the full amount, from the order's own notes:
+
+```bash
+ABSL_COMMITTEE_KEY_FILE=committee.key abslctl sign-refund --pool <pool id> --order <order id> \
+                                      --pool-file pool.json --sequencer-key <sequencer key> --daemon <service>
+```
 
 ## 8. While the pool runs
 
@@ -182,17 +187,26 @@ ABSL_COMMITTEE_KEY_FILE=committee.key abslctl sign-release --pool <pool id> --po
 
 If a release sits in no block, the service puts out the same release at a higher fee; everyone runs `sign-release` again (you with `--as-provider`). If the key holders refuse a release, the six-month path is yours alone.
 
-Moving to new key holders or a higher stage works the same way, into twenty full notes under the new script. **It has no command yet:** today only the Signet run does it.
+Moving to new key holders or a higher stage works the same way, into twenty full notes under the new script. You add a coin of your own to make up the new stage size; the change and the fee come from that coin, never from the notes. Each key holder checks the move before it signs:
+
+```bash
+abslctl move-up --pool <pool id> --pool-file pool.json --target-script <new pool script> \
+                --target-key-holders <n> --coin <txid>:<vout> --change-script <your script> --daemon <service>
+ABSL_COMMITTEE_KEY_FILE=committee.key abslctl sign-move --pool <pool id> --pool-file pool.json \
+                                      --target-script <new pool script> --change-script <your script> --daemon <service>
+bitcoin-cli -signet signrawtransactionwithwallet <move transaction hex>     # your coin
+abslctl move-finish --pool <pool id> --signed-tx <hex from the wallet> --daemon <service>
+```
+
+The new pool is then registered from the moved notes like any other, with the new key holders' seats.
 
 ## What can go wrong
 
 - **You lose a key file or its passphrase:** use the backup key. Lose both and nobody can move the notes: every path needs one of them.
 - **A key holder stops signing:** blocks need a threshold, not all of them; a key holder who skips a case has its own pools stop.
 - **The sequencer stops or cheats:** standbys carry the pool on, and a proven fault moves it to a new key; the coins never move for this.
-- **Fees spike:** a stuck refund is replaced by the next level you signed, up to 100 sat/vB.
+- **Fees spike:** a stuck refund is replaced by the next level you signed, up to 100 sat/vB. While fees are above 50 sat/vB the pool takes no new orders.
 
 ## What is still missing
 
-- **Moving up a stage** has no command yet (step 9).
-- **Key holders signing a refund** have no checking command yet: they sign the messages the service shows ([audit pack](audit/README.md), section 8).
 - **Lightning is not connected yet.** The invoice in step 7 comes from your Lightning node; ABSL's link to it (LNURL-pay with LUD-21 verify) is planned.

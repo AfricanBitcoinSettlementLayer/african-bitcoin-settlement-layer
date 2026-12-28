@@ -99,6 +99,19 @@ ABSL_LIVE_STAGE=3 cargo run --release -p absl-sequencerd --example signet_daemon
 
 Run one stage at a time: both use the same two nodes. Each run ends with `DAEMON RUN PASSED: every step held.` or with the step that failed, uses new keys and a new ledger beside the node directories, and prints `record kept in <file>`: the saved pool record.
 
+## The sandbox
+
+A test setup on your machine in one command, for trying ABSL rather than testing it:
+
+```
+cargo build -p absl-sequencerd -p abslctl
+cargo run -p absl-sequencerd --example signet_daemon_run -- --sandbox
+```
+
+It needs Bitcoin Core 31.0 or newer at `~/bitcoin/bin` (or set `ABSL_LIVE_BITCOIN_CLI` and `ABSL_LIVE_BITCOIND`). It does not use the two nodes above: it makes a fresh private Signet in `~/absl-sandbox/<time>`, with nodes of its own on ports 39332 and 39342, and mines its first 110 blocks. Then it runs the first seven steps of the run: the sequencer, providers and a payer admitted, a stage-1 pool funded and registered, its key holders signing blocks, and one order accepted, its refund signed in advance and its offer accepted.
+
+It stops there and prints the service's address, the sequencer key, the pool, the pool file, the key files and their passphrase file, and commands to try, such as `abslctl check-pool`, `abslctl notes` and `abslctl report-paid`. The service and the key holders keep running until you press Enter; then the nodes stop. The files stay, and each sandbox starts on a fresh chain, so its blocks are always quick to mine.
+
 ## How the run grew
 
 The sections below are the run's history, oldest first. The earliest, store-level run is still in the repository:

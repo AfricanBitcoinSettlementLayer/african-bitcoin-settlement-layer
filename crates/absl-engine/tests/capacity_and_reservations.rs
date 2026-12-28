@@ -307,3 +307,24 @@ fn fee_reserve_requirement_uses_the_ceiling_the_floor_and_batches() {
     );
     assert_eq!(required_fee_reserve_sats(model, u64::MAX, 2), None);
 }
+
+#[test]
+fn the_gauge_follows_the_highest_level_refunds_are_signed_at() {
+    use absl_engine::capacity::{
+        PER_ORDER_REFUND_VBYTES, per_order_refund_fees_sats, refunds_signed_in_advance_hold,
+    };
+    // Refunds are signed in advance up to 100 sat/vB; the gauge leaves room
+    // for one bump, so it holds up to 50 sat/vB.
+    assert!(refunds_signed_in_advance_hold(1));
+    assert!(refunds_signed_in_advance_hold(50));
+    assert!(!refunds_signed_in_advance_hold(51));
+    assert!(!refunds_signed_in_advance_hold(0));
+    assert!(!refunds_signed_in_advance_hold(u64::MAX));
+    // One refund per order, at the ceiling.
+    assert_eq!(per_order_refund_fees_sats(0), Some(0));
+    assert_eq!(
+        per_order_refund_fees_sats(3),
+        Some(3 * PER_ORDER_REFUND_VBYTES * 100)
+    );
+    assert_eq!(per_order_refund_fees_sats(u64::MAX), None);
+}

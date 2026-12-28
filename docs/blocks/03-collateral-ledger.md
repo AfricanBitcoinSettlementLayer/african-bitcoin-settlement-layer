@@ -4,17 +4,17 @@
 
 ## Every order is backed in full
 
-A pool's collateral, less a fee reserve for refunds, is its **net base**. An order may use at most a quarter of it, all open orders at most half, and one business at most a quarter. An order that does not fit in full is refused; it is never half covered.
+A pool's collateral, less a fee reserve the provider keeps back, is its **net base**. An order may use at most a quarter of it, all open orders at most half, and one business at most a quarter. An order that does not fit in full is refused; it is never half covered.
 
 ```text
 collateral          1,000,000 sats   (a stage-1 pool)
-fee reserve           166,400 sats   (sized at 100 sat/vB)
+fee reserve           166,400 sats   (the provider's buffer)
 net base              833,600 sats
 largest order         208,400 sats   (a quarter)
 all open orders       416,800 sats   (a half)
 ```
 
-The pool is held as **twenty equal notes**. Each accepted order is given its own notes, with room for its refund's fee, so a refund never competes with another order for the same coins. New orders are also limited to what the fee reserve can refund at the fee rates the Bitcoin nodes report.
+The pool is held as **twenty equal notes**. Each accepted order is given its own notes, with room for its refund's fee, so a refund never competes with another order for the same coins. The refunds are signed in advance at up to 100 sat/vB, so while the Bitcoin nodes report fees above 50 sat/vB, which leaves no room for a bump, the pool takes no new orders.
 
 ## The open ledger
 

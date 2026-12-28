@@ -1688,7 +1688,7 @@ fn pool_status_reports_cover_and_track_record() {
 }
 
 #[test]
-fn fee_gauge_limits_new_orders_to_what_the_reserve_can_refund() {
+fn fee_gauge_stops_new_orders_when_refunds_signed_in_advance_could_not_confirm() {
     use absl_adapters::sequencer::FeeGaugeState;
     // Collateral 375,000 with 75,000 set aside for miner fees.
     let (store, pool_id) = setup_with(None, 375_000, 75_000, 150_000);
@@ -1701,34 +1701,40 @@ fn fee_gauge_limits_new_orders_to_what_the_reserve_can_refund() {
         store.record_feerate([1; 32], 0, 900, 105),
         Err(SequencerStoreError::InvalidFeeObservation)
     ));
-    // At 20 sat/vB the 100 sat/vB ceiling decides. One open order needs two
-    // payout transactions' worth: 100 x (660 + 43) = 70,300 sats. It fits.
+    // At 20 sat/vB the refunds signed in advance, up to 100 sat/vB, have
+    // room for a bump. Each order's refund comes from its own notes; the
+    // gauge reports what they could cost at the ceiling: 640 vbytes each.
     store.record_feerate([1; 32], 20, 900, 105).unwrap();
     store
         .submit_intent(&intent_at(pool_id, 22, 191, 1_000, 100), 110)
         .unwrap();
     let one = store.pool_status(pool_id, 110).unwrap().unwrap();
     assert_eq!(one.fee_gauge.state, FeeGaugeState::Sufficient);
-    assert_eq!(one.fee_gauge.required_reserve_sats, Some(70_300));
+    assert_eq!(one.fee_gauge.required_reserve_sats, Some(64_000));
     assert!(one.covered);
-    // A second order adds one refund output: 74,600 sats. It fits.
+    // More orders are not limited by the reserve: their notes carry their
+    // fees.
     store
         .submit_intent(&intent_at(pool_id, 23, 192, 1_000, 100), 111)
         .unwrap();
-    // A third would need 78,900 sats: refused, whichever payer sends it.
-    assert!(matches!(
-        store.submit_intent(&intent_at(pool_id, 25, 193, 1_000, 100), 112),
-        Err(SequencerStoreError::FeeReserveInsufficient)
-    ));
+    store
+        .submit_intent(&intent_at(pool_id, 25, 193, 1_000, 100), 112)
+        .unwrap();
 
-    // Fees rise to 60 sat/vB, above half the ceiling, so twice the reading
-    // decides: 2 x 60 x 746 = 89,520 sats. The orders already in keep their
-    // protection, but the pool is no longer reported as covered.
+    // Fees rise to 60 sat/vB: with room for one bump that is 120, above the
+    // highest level the refunds were signed at. The orders already in keep
+    // their refunds, but the pool is not reported as covered and new orders
+    // wait.
     store.record_feerate([1; 32], 60, 901, 115).unwrap();
     let short = store.pool_status(pool_id, 116).unwrap().unwrap();
     assert_eq!(short.fee_gauge.state, FeeGaugeState::Short);
-    assert_eq!(short.fee_gauge.required_reserve_sats, Some(89_520));
+    assert_eq!(short.fee_gauge.required_reserve_sats, Some(192_000));
     assert!(!short.covered);
+    let refused = store.submit_intent(&intent_at(pool_id, 22, 194, 1_000, 115), 116);
+    assert!(
+        matches!(refused, Err(SequencerStoreError::FeeReserveInsufficient)),
+        "{refused:?}"
+    );
     // An older reading never replaces a newer one.
     store.record_feerate([1; 32], 1, 899, 114).unwrap();
     assert_eq!(
@@ -1740,31 +1746,28 @@ fn fee_gauge_limits_new_orders_to_what_the_reserve_can_refund() {
             .feerate_sat_per_vb,
         Some(60)
     );
-
-    // Fees fall to 5 sat/vB: covered again at the ceiling amount.
-    store.record_feerate([1; 32], 5, 902, 120).unwrap();
-    let calm = store.pool_status(pool_id, 121).unwrap().unwrap();
-    assert_eq!(calm.fee_gauge.state, FeeGaugeState::Sufficient);
-    assert_eq!(calm.fee_gauge.required_reserve_sats, Some(74_600));
-    assert!(calm.covered);
+    // At 50 sat/vB a bump still fits under the ceiling.
+    store.record_feerate([1; 32], 50, 902, 118).unwrap();
+    let edge = store.pool_status(pool_id, 119).unwrap().unwrap();
+    assert_eq!(edge.fee_gauge.state, FeeGaugeState::Sufficient);
+    assert!(edge.covered);
 
     // A reading for another chain does not apply here, and a reading more
     // than an hour old stops new orders until the monitor reports again.
-    store.record_feerate([8; 32], 500, 902, 121).unwrap();
-    let stale_at = 120 + 3_601;
+    store.record_feerate([8; 32], 500, 903, 121).unwrap();
+    let stale_at = 118 + 3_601;
     let stale = store.pool_status(pool_id, stale_at).unwrap().unwrap();
     assert_eq!(stale.fee_gauge.state, FeeGaugeState::Stale);
     assert!(!stale.covered);
     assert!(matches!(
-        store.submit_intent(&intent_at(pool_id, 25, 193, 1_000, stale_at - 1), stale_at),
+        store.submit_intent(&intent_at(pool_id, 22, 194, 1_000, stale_at - 1), stale_at),
         Err(SequencerStoreError::FeeObservationStale)
     ));
-    // With a fresh reading the stale refusal goes, and the reserve decides.
+    // With a fresh, calm reading new orders come in again.
     store.record_feerate([1; 32], 5, 930, stale_at).unwrap();
-    assert!(matches!(
-        store.submit_intent(&intent_at(pool_id, 25, 193, 1_000, stale_at - 1), stale_at),
-        Err(SequencerStoreError::FeeReserveInsufficient)
-    ));
+    store
+        .submit_intent(&intent_at(pool_id, 22, 194, 1_000, stale_at - 1), stale_at)
+        .unwrap();
 }
 
 #[test]

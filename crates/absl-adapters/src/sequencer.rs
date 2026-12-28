@@ -10,10 +10,7 @@ use std::{collections::HashMap, path::Path, sync::Mutex, time::Duration};
 
 use absl_engine::{
     batch::{PoolId, PoolReservationBook, QueuedOrder, process_pool_batch},
-    capacity::{
-        CapacityConditions, PAYOUT_SIZE_MODEL_V1, payer_exposure_cap_sats,
-        required_fee_reserve_sats,
-    },
+    capacity::{CapacityConditions, payer_exposure_cap_sats},
     order::OrderState,
     reservation::Reservation,
 };
@@ -230,6 +227,16 @@ CREATE TABLE IF NOT EXISTS sequencer_refund_destinations (
     pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
     order_id BLOB NOT NULL CHECK(length(order_id) = 32),
     script_pubkey BLOB NOT NULL CHECK(length(script_pubkey) > 0),
+    PRIMARY KEY (pool_id, order_id)
+) WITHOUT ROWID;
+-- The payer's signed order request and the salt that opens its refund
+-- commitment, kept so a key holder can check a refund's destination itself
+-- before signing it.
+CREATE TABLE IF NOT EXISTS sequencer_refund_openings (
+    pool_id BLOB NOT NULL CHECK(length(pool_id) = 32),
+    order_id BLOB NOT NULL CHECK(length(order_id) = 32),
+    intent BLOB NOT NULL CHECK(length(intent) > 0),
+    salt BLOB NOT NULL CHECK(length(salt) = 32),
     PRIMARY KEY (pool_id, order_id)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sequencer_refund_signing (
@@ -844,7 +851,7 @@ impl std::fmt::Display for SequencerStoreError {
                 f.write_str("payer's queued and open orders would exceed its limit in this pool")
             }
             Self::FeeReserveInsufficient => {
-                f.write_str("fee reserve cannot refund every open order at the current feerate")
+                f.write_str("fees are above what the refunds signed in advance can pay: new orders wait")
             }
             Self::FeeObservationStale => {
                 f.write_str("the last Bitcoin fee reading is too old to admit new orders")
@@ -2337,7 +2344,41 @@ impl SqliteSequencerStore {
                 script_pubkey
             ],
         )?;
+        let intent_bytes = signed_intent
+            .encode()
+            .map_err(|_| SequencerStoreError::InvalidRefundDestination)?;
+        connection.execute(
+            "INSERT INTO sequencer_refund_openings(pool_id, order_id, intent, salt) VALUES(?1, ?2, ?3, ?4) ON CONFLICT(pool_id, order_id) DO NOTHING",
+            params![
+                intent.pool_id.as_slice(),
+                intent.order_id.as_slice(),
+                intent_bytes,
+                salt.as_slice()
+            ],
+        )?;
         Ok(())
+    }
+
+    /// The opening of an order's refund destination: the payer's signed
+    /// order request, the salt and the script. With it anyone can check
+    /// that a refund pays the script the payer committed to.
+    pub fn refund_opening(
+        &self,
+        pool_id: PoolId,
+        order_id: [u8; 32],
+    ) -> Result<Option<(Vec<u8>, [u8; 32], Vec<u8>)>, SequencerStoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SequencerStoreError::LockPoisoned)?;
+        let row: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = connection
+            .query_row(
+                "SELECT o.intent, o.salt, d.script_pubkey FROM sequencer_refund_openings o JOIN sequencer_refund_destinations d ON d.pool_id=o.pool_id AND d.order_id=o.order_id WHERE o.pool_id=?1 AND o.order_id=?2",
+                params![pool_id.as_slice(), order_id.as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(intent, salt, script)| Some((intent, salt.try_into().ok()?, script))))
     }
 
     /// Build the refund transaction for one decided order and put it out for
@@ -4022,8 +4063,8 @@ impl SqliteSequencerStore {
         {
             return Err(SequencerStoreError::PayerExposureLimit);
         }
-        // Fee gauge: with this order added, the registered reserve must still
-        // refund every queued and open order at the last observed feerate.
+        // Fee gauge: the last feerate reading must leave the refunds signed
+        // in advance room to confirm, with one bump, at their highest level.
         let gauge = fee_gauge(
             &transaction,
             &registration.record,
@@ -6273,8 +6314,9 @@ fn latest_judge_draw(
     )))
 }
 
-/// Compare a pool's registered fee reserve with what `live_orders` refunds
-/// would cost at the chain's last fee reading.
+/// Whether the chain's last fee reading leaves the refunds signed in advance
+/// room to confirm, and what the refunds of `live_orders` orders could cost
+/// at the ceiling, paid from their own notes.
 fn fee_gauge(
     connection: &Connection,
     registration: &PoolRegistrationV1,
@@ -6298,11 +6340,16 @@ fn fee_gauge(
     };
     let feerate = positive(feerate)?;
     let observed_at = positive(observed_at)?;
-    let required = required_fee_reserve_sats(PAYOUT_SIZE_MODEL_V1, feerate, live_orders)
+    // Refunds are paid one per order, from the order's own notes, which
+    // were chosen to carry their fee at every level up to the ceiling. So
+    // what can fail is the ceiling itself: once the feerate, with room for
+    // one bump, is above the highest level the refunds were signed at, new
+    // orders wait. The reserve is not drawn on for refunds.
+    let required = absl_engine::capacity::per_order_refund_fees_sats(live_orders)
         .ok_or(SequencerStoreError::IntegerRange)?;
     let state = if now > observed_at.saturating_add(FEE_OBSERVATION_MAX_AGE_SECONDS) {
         FeeGaugeState::Stale
-    } else if required > registration.fee_reserve_sats {
+    } else if !absl_engine::capacity::refunds_signed_in_advance_hold(feerate) {
         FeeGaugeState::Short
     } else {
         FeeGaugeState::Sufficient

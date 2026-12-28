@@ -9,7 +9,7 @@
 | `absl-sequencerd` | One per active sequencer, and one per standby | Its sequencer key file; the SQLite ledger; cookies for two Bitcoin Core nodes |
 | `abslctl sign-blocks` | One per key holder per pool, with `--listen` for orders, appeals, votes and payers sent to it | The key holder's committee key file; its own state of what it pinned |
 | `abslctl witness-head`, `keyholder-watch` | Per key holder, on a timer | Its operator key; the last head it countersigned |
-| `abslctl` provider commands | When the provider acts: admission, rails, `pool-entry`, `presign-refund`, `send-package`, `report-paid`, `file-statement`, `renew`, `top-up`, `leave`, `release` | The provider's key file and the pool's entry file |
+| `abslctl` provider commands | When the provider acts: admission, rails, `pool-entry`, `presign-refund`, `send-package`, `report-paid`, `file-statement`, `renew`, `top-up`, `leave`, `release`, `move-up`, `move-finish`; for key holders `sign-refund`, `sign-release`, `sign-move` | The provider's key file and the pool's entry file |
 | `abslctl check-pool` | Anyone, any time | Nothing secret; optionally a Bitcoin node of its own |
 | Payer software | The payer's wallet, for example on the payer SDK | The payer's key |
 
@@ -37,7 +37,7 @@ Private to the parties: the invoice, the Terms, the offer, the payer's identity,
 |---|---|---|
 | Payer ⇄ service | Orders, offer acceptances, appeals, statements, payment proofs | The payer SDK checks the package, the invoice and the offer before paying |
 | Provider ⇄ service | Refunds signed in advance, packages, "paid" reports, statements, spends | Provider commands rebuild every transaction before signing |
-| Key holders ⇄ service | Block proposals, heads, votes, spends | `sign-blocks` checks blocks, events, the judging log and draws; renewal, top-up and release commands check transactions; refunds and moves do not yet have a checking command |
+| Key holders ⇄ service | Block proposals, heads, votes, spends | `sign-blocks` checks blocks, events, the judging log and draws; renewal, top-up, refund, release and move commands check each transaction before signing |
 | Service ⇄ Bitcoin | Reads and broadcasts | Two nodes must agree |
 | Anyone ⇄ public record | Everything published | `abslctl check-pool` and the TypeScript checker |
 

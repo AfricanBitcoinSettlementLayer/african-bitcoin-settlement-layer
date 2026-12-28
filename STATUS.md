@@ -67,11 +67,12 @@ Neither means safe for real money.
 | Moving up a stage, or to new key holders | A move is a way of leaving: the provider asks to leave, payers have the same window, nothing may be open. Then, instead of paying itself, the provider moves every note, with coins of its own, to twenty full notes under the new key holders' script in one transaction (`POST /v1/pools/{pool}/exit/move`). The old key holders and the provider sign the notes; the provider signs its coins (`/exit/move/witnesses`). Six blocks deep, the old pool is closed and the new notes are registered as a new pool with the new key holders' seats, like any other, linked to the old one (`moved_from_pool_id`, `moved_to_pool_id`). The coins never leave a lock held by key holders. A pool never moves down a stage. | Signet, stage 1 to stage 2 (26 December 2026) |
 | Locked keys | Every key a program uses is kept in a file locked with a passphrase (`ABSL-KEY/1`, Argon2id and XChaCha20-Poly1305); a key in the clear is refused outside tests. `abslctl key new`, `lock`, `show`. | Signet, stage 1 (18 December 2026) |
 | Payer rules | Payer registration, a limit per business (all of a business's keys share one quarter of the pool), and a provider's own block list. | Tests |
-| Fee gauge | New orders are limited to what the fee reserve can refund at the fee rate the nodes report. | Signet |
+| Fee gauge | Refunds pay their fee from the order's own notes, signed in advance up to 100 sat/vB; new orders wait while the nodes report fees above 50 sat/vB. | Tests (28 December 2026) |
 | A second checker | `clients/absl-verify-ts`: a TypeScript checker written from the specs, sharing no code with the Rust. It reads every record format, checks every signature and replays a whole pool like `abslctl check-pool`. It agrees with the Rust on every test file and every saved pool. It does not ask Bitcoin; the Rust checker does that. | Tests (27 December 2026) |
 | Saved pool records | `abslctl check-pool --record <new file>` saves every answer a passed check read, so the pool can be checked again with no service, by either checker. Each Signet run saves one; a stage-three record with its full judging log is a test file. | Stand-in nodes, stage 3 (27 December 2026) |
 | Payer SDK | `clients/absl-payer-ts`: everything a payer's wallet signs, checks and seals for an order, from registering to a refund, and voting when drawn as a judge. Before paying it checks the pool, the block, the provider's binding, the invoice and the offer, and signs nothing if one fails. Everything it signs or seals is byte for byte what the Rust makes (`spec/vectors/payer-v1`). | Tests; not yet against a running service (27 December 2026) |
-| Provider commands | `abslctl provider-admission` and `admit-provider`, `publish-rails`, `seat`, `presign-refund`, `send-package`, `report-paid`, `file-statement`, `leave`, `release` and `sign-release`. Each command that signs checks first: a refund must spend only the order's notes and pay the payer's committed script the full amount; a package is checked as the payer's wallet will check it; a release must take every free note to the provider's own script at the stated fee. The Signet run now uses them. | Stand-in nodes, stages 1 and 3 (27 December 2026) |
+| Sandbox | `signet_daemon_run -- --sandbox` makes a fresh private Signet with two nodes, a sequencer, a funded pool with its key holders and an open order, and keeps them running to try commands against. See `docs/ABSL_SIGNET_LIVE_RUN.md`. | Stand-in nodes (28 December 2026) |
+| Provider commands | `abslctl provider-admission` and `admit-provider`, `publish-rails`, `seat`, `presign-refund`, `send-package`, `report-paid`, `file-statement`, `leave`, `release`, `move-up` and `move-finish`; for key holders `sign-refund`, `sign-release` and `sign-move`. Each command that signs checks first: a refund must spend only the order's notes and pay the payer's committed script the full amount; a package is checked as the payer's wallet will check it; a release must take every free note to the provider's own script at the stated fee. The Signet run now uses them. | Stand-in nodes, stages 1 and 3 (27 December 2026) |
 | Provider guide | `docs/provider-first-pool.md`: from keys to a running pool, and what a provider does while it runs, with the command for each step. `abslctl pool-entry --pool-sats` now also prints the twenty-note funding transaction for a wallet to fund. | 27 December 2026 |
 | Audit pack | `docs/audit/README.md`: what to review, every way a sat can leave the collateral, the threats, and what ABSL does not protect. | 27 December 2026 |
 
@@ -89,17 +90,15 @@ Written up in [`docs/ABSL_DESIGN_NOTES_2026-12-16.md`](docs/ABSL_DESIGN_NOTES_20
 
 ### Next
 
-1. **The Signet run of the provider commands**, stages 1 and 3.
-2. **Lightning:** LNURL-pay with LUD-21 verify, and a real Lightning node in the Signet run.
-3. **Checking commands for key holders** on refunds and moves, and a provider command for moving up a stage. Releases have one (`sign-release`).
+1. **Lightning:** LNURL-pay with LUD-21 verify, and a real Lightning node in the Signet run.
+2. **Open testing:** others run the sandbox and the Signet run and report what breaks; then grants, the outside audit and a capped pilot.
 
 ### Known gaps in what is built
 
-- **Key holders sign refunds and moves without a checking command.** Renewals, top-ups and releases have one (`sign-renewal`, `sign-top-up`, `sign-release`); for refunds and moves, key holders sign the sighashes the service shows. The provider's signature is still needed on every spend. See `docs/audit/README.md`, section 8.
 - **Judge lists:** a payer left off a list is protected only if it looks for itself and tells a key holder before the draw. Who is one business, and a suspension, rest on the registrar's word.
 - **Heads:** the judging log is pinned by the key holders in the blocks they sign, not in the sequencer's head; a countersignature carries no time of its own.
 - **The checker and old pools.** For a pool whose coins have moved on, the checker sends you to the successor; it does not trace the spend between them.
-- **The fee gauge** still sizes the reserve as if refunds were combined, up to 500 a transaction; refunds are now paid one per order from the order's own notes. See `spec/schemas/fee-gauge-v1.md`.
+- **The fee gauge** stops new orders while fees are above 50 sat/vB, since refunds are signed in advance up to 100 sat/vB and need room for one bump. See `spec/schemas/fee-gauge-v1.md`.
 - **Fees:** a stuck top-up or move is sped up only by the provider spending its change; the service does not do it. A refund already at 100 sat/vB cannot go higher.
 - **Reorgs** deeper than the two dozen blocks the service remembers are not seen as reorgs; a pool whose collateral is still short after the hour is halted.
 - **A move** keeps the exit window, so moving up a stage takes three weeks; and the new pool keeps nothing of the old one's history but the link.
@@ -108,7 +107,6 @@ Written up in [`docs/ABSL_DESIGN_NOTES_2026-12-16.md`](docs/ABSL_DESIGN_NOTES_20
 
 - **Lightning.** Invoices are read and a payment can be proven by its preimage, but no real Lightning node is connected: in the runs, the run itself plays the provider's node. LNURL-pay with LUD-21 verify is not built.
 - **Security of the service, the rest.** TLS, request limits, backups and a typed passphrase are built. Backups are by command; nothing takes them on a schedule or keeps them elsewhere.
-- **Moving up a stage** has no provider command yet; only the Signet run does it.
 - **Testing with real payers and providers,** then **an outside audit,** then a capped pilot. No real funds before the audit and the pilot decision.
 
 ## What ABSL cannot prove

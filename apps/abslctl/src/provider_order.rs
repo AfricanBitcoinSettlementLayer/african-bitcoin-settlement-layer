@@ -1154,3 +1154,668 @@ pub fn sign_release_command(arguments: &[String]) -> Result<(), String> {
     );
     Ok(())
 }
+
+/// The notes the service gave an order, as listed by its notes route.
+fn order_notes(daemon: &str, path: &str) -> Result<Vec<Note>, String> {
+    let listed = expect(
+        request("GET", daemon, &format!("{path}/notes"), &[], "")?,
+        &[200],
+    )?;
+    listed["notes"]
+        .as_array()
+        .ok_or("the service listed no notes for the order")?
+        .iter()
+        .map(|note| -> Result<Note, String> {
+            let txid: Txid = note["txid"]
+                .as_str()
+                .and_then(|text| text.parse().ok())
+                .ok_or("a note has no txid")?;
+            Ok(Note {
+                outpoint: OutPoint {
+                    txid,
+                    vout: u32::try_from(note["vout"].as_u64().ok_or("a note has no vout")?)
+                        .map_err(|_| "a note's vout is too large")?,
+                },
+                value_sats: note["value_sats"].as_u64().ok_or("a note has no value")?,
+            })
+        })
+        .collect()
+}
+
+/// The block entry that accepted `order_id`, from the pool's blocks, each
+/// checked as signed by `sequencer_key`.
+fn accepted_entry(
+    daemon: &str,
+    pool_id: &[u8; 32],
+    order_id: &[u8; 32],
+    sequencer_key: &[u8; 32],
+) -> Result<absl_protocol::pool_block::PoolBlockEntryV1, String> {
+    for sequence in 1_u64.. {
+        let (status, shown) = request(
+            "GET",
+            daemon,
+            &format!("/v1/pools/{}/blocks/{sequence}", hex(pool_id)),
+            &[],
+            "",
+        )?;
+        if status == 404 {
+            break;
+        }
+        let shown = expect((status, shown), &[200])?;
+        let block = SignedPoolBlockV1::decode(
+            &shown["block_hex"]
+                .as_str()
+                .and_then(decode_hex)
+                .ok_or("a block is not hex")?,
+        )
+        .map_err(|_| format!("block {sequence} is not a valid record"))?;
+        if block.block.pool_id != *pool_id
+            || block.block.sequencer_key != *sequencer_key
+            || block.verify().is_err()
+        {
+            return Err(format!(
+                "block {sequence} is not signed by this pool's sequencer key: refused"
+            ));
+        }
+        if let Some(entry) = block.block.entries.iter().find(|entry| {
+            entry.order_id == *order_id && entry.decision == PoolBlockDecision::Accepted
+        }) {
+            return Ok(entry.clone());
+        }
+    }
+    Err("no block of this pool accepts the order: refused".to_owned())
+}
+
+/// `abslctl sign-refund`: a key holder signs an order's refund only after
+/// checking it itself: the judges' decision is a full refund, signed by the
+/// sequencer; the payer's signed request is the one a block accepted, and
+/// its refund commitment opens to the script the refund pays; the refund
+/// pays that script the order's full amount from the order's own notes,
+/// sends the rest back to the pool, and pays no more fee than the highest
+/// level allows. The signature hashes are recomputed, never taken.
+pub fn sign_refund_command(arguments: &[String]) -> Result<(), String> {
+    refuse_unknown(
+        arguments,
+        &[
+            "--pool",
+            "--order",
+            "--pool-file",
+            "--sequencer-key",
+            "--daemon",
+        ],
+    )?;
+    let (pool_id, order_id) = pool_and_order(arguments)?;
+    let pool = load_pool(required(arguments, "--pool-file")?)?;
+    let sequencer_key = fixed32(required(arguments, "--sequencer-key")?, "--sequencer-key")?;
+    let secret = key("ABSL_COMMITTEE_KEY")?;
+    let me = public_key(&secret);
+    if !pool.committee_keys.contains(&me) {
+        return Err("ABSL_COMMITTEE_KEY_FILE is not one of this pool's key holders".to_owned());
+    }
+    let daemon = daemon_flag(arguments)?;
+    let path = order_path(&pool_id, &order_id);
+
+    // The decision: a full refund, signed by the sequencer, for this order.
+    let judging = expect(
+        request("GET", &daemon, &format!("{path}/judging"), &[], "")?,
+        &[200],
+    )?;
+    let decision = absl_protocol::judge_vote::SignedJudgeDecisionV1::decode(
+        &judging["decision"]["decision_hex"]
+            .as_str()
+            .and_then(decode_hex)
+            .ok_or("the order has no published decision: refused")?,
+    )
+    .map_err(|_| "the decision is not a valid record: refused")?;
+    if decision.verify().is_err()
+        || decision.record.sequencer_key != sequencer_key
+        || decision.record.pool_id != pool_id
+        || decision.record.order_id != order_id
+        || decision.record.outcome != absl_protocol::judge_vote::JudgeOutcome::Refund
+    {
+        return Err(
+            "the published decision is not a full refund signed by this sequencer for this order: refused"
+                .to_owned(),
+        );
+    }
+
+    // The refund out for signing, and the opening of its destination.
+    let signing = expect(
+        request("GET", &daemon, &format!("{path}/refund"), &[], "")?,
+        &[200],
+    )?;
+    if signing["orders"].as_array().map_or(0, Vec::len) > 1 {
+        return Err("the refund pays several orders at once: refused".to_owned());
+    }
+    let opening = &signing["refund_opening"];
+    let opening_field = |name: &str| {
+        opening[name]
+            .as_str()
+            .and_then(decode_hex)
+            .ok_or_else(|| format!("the service shows no {name} for the refund: refused"))
+    };
+    let intent = SignedOrderIntentV1::decode(&opening_field("intent_hex")?)
+        .map_err(|_| "the payer's order request is not valid: refused")?;
+    let salt: [u8; 32] = opening_field("salt_hex")?
+        .try_into()
+        .map_err(|_| "the salt is not 32 bytes: refused")?;
+    let script_bytes = opening_field("script_pubkey_hex")?;
+    if intent.intent.pool_id != pool_id || intent.intent.order_id != order_id {
+        return Err("the order request shown is for another order: refused".to_owned());
+    }
+    let entry = accepted_entry(&daemon, &pool_id, &order_id, &sequencer_key)?;
+    let commitment = intent
+        .request_commitment()
+        .map_err(|_| "cannot compute the order request's commitment")?;
+    if entry.request_commitment != commitment || entry.sats_amount != intent.intent.sats_amount {
+        return Err(
+            "the order request shown is not the one the block accepted: refused".to_owned(),
+        );
+    }
+    absl_protocol::refund::verify_refund_opening(
+        &intent.intent.chain_genesis_hash,
+        &intent.intent.refund_commitment,
+        &salt,
+        &script_bytes,
+    )
+    .map_err(|_| "the refund's destination is not the script the payer committed to: refused")?;
+
+    // The transaction itself.
+    let transaction = raw_transaction(&signing)?;
+    let notes = order_notes(&daemon, &path)?;
+    let mut spent: Vec<OutPoint> = transaction
+        .input
+        .iter()
+        .map(|input| input.previous_output)
+        .collect();
+    let mut held: Vec<OutPoint> = notes.iter().map(|note| note.outpoint).collect();
+    spent.sort();
+    held.sort();
+    if spent != held {
+        return Err("the refund spends other coins than the order's notes: refused".to_owned());
+    }
+    let prevouts: Vec<TxOut> = transaction
+        .input
+        .iter()
+        .map(|input| {
+            let note = notes
+                .iter()
+                .find(|note| note.outpoint == input.previous_output)
+                .ok_or("a refund input is not one of the order's notes")?;
+            Ok(TxOut {
+                value: Amount::from_sat(note.value_sats),
+                script_pubkey: pool.script.clone(),
+            })
+        })
+        .collect::<Result<_, String>>()?;
+    let first = transaction
+        .output
+        .first()
+        .ok_or("the refund has no outputs: refused")?;
+    if first.script_pubkey.as_bytes() != script_bytes.as_slice()
+        || first.value.to_sat() != entry.sats_amount
+        || signing["refund_sats"].as_u64() != Some(entry.sats_amount)
+    {
+        return Err(
+            "the refund does not pay the payer the order's full amount: refused".to_owned(),
+        );
+    }
+    if transaction.output[1..]
+        .iter()
+        .any(|output| output.script_pubkey != pool.script)
+    {
+        return Err("the refund sends the rest somewhere other than the pool: refused".to_owned());
+    }
+    let total_in: u64 = prevouts.iter().map(|prevout| prevout.value.to_sat()).sum();
+    let total_out: u64 = transaction
+        .output
+        .iter()
+        .map(|output| output.value.to_sat())
+        .sum();
+    let fee = total_in
+        .checked_sub(total_out)
+        .ok_or("the refund pays out more than its notes hold: refused")?;
+    let threshold = committee_threshold(pool.committee_keys.len())
+        .ok_or("the pool has a number of key holders no stage allows")?;
+    let highest = *REFUND_FEE_LEVELS_SAT_PER_VB
+        .iter()
+        .max()
+        .ok_or("no fee levels")?;
+    let ceiling = note_refund_fee(
+        pool.committee_keys.len(),
+        threshold,
+        notes.len(),
+        script_bytes.len(),
+        highest,
+    )
+    .and_then(|fee| fee.checked_add(highest * 43 * transaction.output.len() as u64 + 546))
+    .ok_or("cannot bound the refund's fee")?;
+    if Some(fee) != signing["miner_fee_sats"].as_u64() || fee > ceiling {
+        return Err(format!(
+            "the refund pays a miner fee of {fee} sats, more than the highest level allows or than the service states: refused"
+        ));
+    }
+    let mine = (0..transaction.input.len())
+        .map(|index| {
+            script_spend_sighash_at(&transaction, &prevouts, &pool.leaf, index)
+                .ok_or("cannot compute the refund's signature hash")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let shown: Vec<String> = signing["sighashes"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if shown != mine.iter().map(|sighash| hex(sighash)).collect::<Vec<_>>() {
+        return Err(
+            "the service asks for signatures on something other than this refund: refused"
+                .to_owned(),
+        );
+    }
+    let signatures: Vec<String> = mine
+        .iter()
+        .map(|sighash| hex(&sign(&secret, *sighash)))
+        .collect();
+    let signed = expect(
+        post_json(
+            &daemon,
+            &format!("{path}/refund/signatures"),
+            &json!({"committee_key_hex": hex(&me), "signatures_hex": signatures}),
+        )?,
+        &[202],
+    )?;
+    println!("Signed the refund of order {}", hex(&order_id));
+    println!(
+        "  checked: a full refund the judges decided; {} sats to the script the payer committed to, from the order's {} note(s); miner fee {fee} sats",
+        entry.sats_amount,
+        notes.len()
+    );
+    println!("  complete: {}", signed["complete"]);
+    Ok(())
+}
+
+/// The move out for signing, checked against what the signer knows: every
+/// free note of the pool goes in first, at the pool's script; the
+/// provider's coins follow; the outputs are twenty equal notes at the new
+/// pool's script and at most one change output to the provider's own
+/// script, which takes nothing from the pool's notes. Returns the
+/// signature hashes of the pool's notes.
+fn checked_move(
+    daemon: &str,
+    pool_id: &[u8; 32],
+    pool: &crate::provider::Pool,
+    target_script: &[u8],
+    change_script: Option<&[u8]>,
+) -> Result<(Vec<[u8; 32]>, Value), String> {
+    let exit = expect(
+        request(
+            "GET",
+            daemon,
+            &format!("/v1/pools/{}/exit", hex(pool_id)),
+            &[],
+            "",
+        )?,
+        &[200],
+    )?;
+    let release = &exit["release"];
+    let moving = &exit["move"];
+    if release.is_null() || moving.is_null() {
+        return Err("no move is out for signing".to_owned());
+    }
+    let transaction = raw_transaction(release)?;
+    let note_inputs = usize::try_from(moving["note_inputs"].as_u64().ok_or("no note count")?)
+        .map_err(|_| "too many notes")?;
+    let renewal = expect(
+        request(
+            "GET",
+            daemon,
+            &format!("/v1/pools/{}/renewal", hex(pool_id)),
+            &[],
+            "",
+        )?,
+        &[200],
+    )?;
+    let notes = renewal["notes"]
+        .as_array()
+        .ok_or("the service listed no notes")?;
+    let free = notes
+        .iter()
+        .filter(|note| note["held_by_an_order"] == false)
+        .count();
+    if note_inputs != free || transaction.input.len() <= note_inputs {
+        return Err(
+            "the move does not take every free note of the pool, then the provider's coin: refused"
+                .to_owned(),
+        );
+    }
+    // The pool's notes: their value from the pool's own note list.
+    let mut prevouts = Vec::new();
+    for input in &transaction.input[..note_inputs] {
+        let value = notes
+            .iter()
+            .find(|note| {
+                note["txid"].as_str() == Some(&input.previous_output.txid.to_string())
+                    && note["vout"].as_u64() == Some(u64::from(input.previous_output.vout))
+                    && note["held_by_an_order"] == false
+            })
+            .and_then(|note| note["value_sats"].as_u64())
+            .ok_or_else(|| {
+                format!(
+                    "input {} is not a free note of the pool",
+                    input.previous_output
+                )
+            })?;
+        prevouts.push(TxOut {
+            value: Amount::from_sat(value),
+            script_pubkey: pool.script.clone(),
+        });
+    }
+    // The provider's coins: as the service read them. A wrong reading only
+    // makes the signatures invalid; it cannot move the pool's notes.
+    let shown_prevouts = moving["prevouts"]
+        .as_array()
+        .ok_or("the service lists no prevouts for the move")?;
+    if shown_prevouts.len() != transaction.input.len() {
+        return Err("the move's prevouts do not match its inputs: refused".to_owned());
+    }
+    for shown in &shown_prevouts[note_inputs..] {
+        let script = shown["script_pubkey_hex"]
+            .as_str()
+            .and_then(decode_hex)
+            .ok_or("a coin has no script")?;
+        if script == pool.script.as_bytes() {
+            return Err("the move takes another of the pool's coins: refused".to_owned());
+        }
+        prevouts.push(TxOut {
+            value: Amount::from_sat(shown["value_sats"].as_u64().ok_or("a coin has no value")?),
+            script_pubkey: miniscript::bitcoin::ScriptBuf::from_bytes(script),
+        });
+    }
+    let notes_in: u64 = prevouts[..note_inputs]
+        .iter()
+        .map(|prevout| prevout.value.to_sat())
+        .sum();
+    let coins_in: u64 = prevouts[note_inputs..]
+        .iter()
+        .map(|prevout| prevout.value.to_sat())
+        .sum();
+    // Outputs: twenty equal notes at the new script, then any change.
+    let new_notes: Vec<&TxOut> = transaction
+        .output
+        .iter()
+        .filter(|output| output.script_pubkey.as_bytes() == target_script)
+        .collect();
+    let note_sats = moving["target_note_sats"].as_u64().unwrap_or_default();
+    if new_notes.len() != 20
+        || new_notes
+            .iter()
+            .any(|output| output.value.to_sat() != note_sats)
+        || transaction.output[..20]
+            .iter()
+            .any(|output| output.script_pubkey.as_bytes() != target_script)
+    {
+        return Err(
+            "the move does not make twenty equal notes at the new pool's script: refused"
+                .to_owned(),
+        );
+    }
+    let mut change = 0_u64;
+    for output in &transaction.output[20..] {
+        if change_script != Some(output.script_pubkey.as_bytes()) {
+            return Err(
+                "the move pays somewhere other than the new pool and your change script: refused"
+                    .to_owned(),
+            );
+        }
+        change += output.value.to_sat();
+    }
+    let total_out = note_sats * 20 + change;
+    let fee = (notes_in + coins_in)
+        .checked_sub(total_out)
+        .ok_or("the move pays out more than it takes in: refused")?;
+    if Some(fee) != release["miner_fee_sats"].as_u64() {
+        return Err("the move's fee is not the one the service states: refused".to_owned());
+    }
+    // Every sat of the old notes stays collateral: the change and the fee
+    // come from the provider's coins only.
+    if change + fee > coins_in {
+        return Err("the move takes some of the pool's notes as change or fee: refused".to_owned());
+    }
+    let sighashes = (0..note_inputs)
+        .map(|index| {
+            script_spend_sighash_at(&transaction, &prevouts, &pool.leaf, index)
+                .ok_or("cannot compute the move's signature hash")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let shown: Vec<String> = release["sighashes"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if shown
+        != sighashes
+            .iter()
+            .map(|sighash| hex(sighash))
+            .collect::<Vec<_>>()
+    {
+        return Err(
+            "the service asks for signatures on something other than this move: refused".to_owned(),
+        );
+    }
+    Ok((sighashes, exit))
+}
+
+fn coin_flags(arguments: &[String]) -> Result<Vec<Value>, String> {
+    let mut coins = Vec::new();
+    let mut rest = arguments.iter();
+    while let Some(argument) = rest.next() {
+        if argument == "--coin" {
+            let given = rest.next().ok_or("--coin needs <txid>:<vout>")?;
+            let (txid, vout) = given.split_once(':').ok_or("--coin needs <txid>:<vout>")?;
+            let vout: u32 = vout.parse().map_err(|_| "--coin has a bad vout")?;
+            coins.push(json!({"txid": txid, "vout": vout}));
+        }
+    }
+    if coins.is_empty() {
+        return Err(
+            "--coin is required: the provider's own coin that makes up the new stage".to_owned(),
+        );
+    }
+    Ok(coins)
+}
+
+/// `abslctl move-up`: after the leaving window, the provider asks to move
+/// its free notes and coins of its own to twenty notes under new key
+/// holders, at the next stage. It checks the move and signs for its notes.
+pub fn move_up_command(arguments: &[String]) -> Result<(), String> {
+    refuse_unknown(
+        arguments,
+        &[
+            "--pool",
+            "--pool-file",
+            "--target-script",
+            "--target-key-holders",
+            "--coin",
+            "--change-script",
+            "--daemon",
+        ],
+    )?;
+    let pool_id = fixed32(required(arguments, "--pool")?, "--pool")?;
+    let pool = load_pool(required(arguments, "--pool-file")?)?;
+    let secret = key("ABSL_PROVIDER_KEY")?;
+    if public_key(&secret) != pool.provider_key {
+        return Err("ABSL_PROVIDER_KEY_FILE is not this pool's provider key".to_owned());
+    }
+    let daemon = daemon_flag(arguments)?;
+    let target =
+        decode_hex(required(arguments, "--target-script")?).ok_or("--target-script is not hex")?;
+    let change =
+        decode_hex(required(arguments, "--change-script")?).ok_or("--change-script is not hex")?;
+    let holders = number(arguments, "--target-key-holders", 0)?;
+    let body = json!({
+        "target_script_pubkey_hex": hex(&target),
+        "target_key_holders": holders,
+        "inputs": coin_flags(arguments)?,
+        "change_script_pubkey_hex": hex(&change),
+    });
+    let (status, answer) = post_signed(
+        &daemon,
+        &format!("/v1/pools/{}/exit/move", hex(&pool_id)),
+        &body,
+        &secret,
+    )?;
+    if status != 201 {
+        return Err(refused(status, &answer));
+    }
+    let (sighashes, exit) = checked_move(&daemon, &pool_id, &pool, &target, Some(&change))?;
+    send_release_signatures(&daemon, &pool_id, &secret, &sighashes)?;
+    println!("Move of pool {}", hex(&pool_id));
+    println!(
+        "  checked: {} free note(s) and your coin(s) to twenty notes of {} sats at the new pool's script; miner fee {} sats from your coins",
+        sighashes.len(),
+        exit["move"]["target_note_sats"],
+        exit["release"]["miner_fee_sats"]
+    );
+    println!(
+        "  Signed for the notes. Key holders sign with `abslctl sign-move`; then sign your coin with your wallet:"
+    );
+    println!(
+        "    bitcoin-cli -signet signrawtransactionwithwallet {}",
+        exit["release"]["raw_transaction_hex"]
+            .as_str()
+            .unwrap_or_default()
+    );
+    println!(
+        "  and send it: abslctl move-finish --pool {} --signed-tx <hex from the wallet>",
+        hex(&pool_id)
+    );
+    Ok(())
+}
+
+/// `abslctl sign-move`: a key holder (or, with `--as-provider`, the
+/// provider again, after a fee bump) checks the move and signs for the
+/// pool's notes.
+pub fn sign_move_command(arguments: &[String]) -> Result<(), String> {
+    refuse_unknown(
+        arguments,
+        &[
+            "--pool",
+            "--pool-file",
+            "--target-script",
+            "--change-script",
+            "--as-provider",
+            "--daemon",
+        ],
+    )?;
+    let pool_id = fixed32(required(arguments, "--pool")?, "--pool")?;
+    let pool = load_pool(required(arguments, "--pool-file")?)?;
+    let as_provider = arguments.iter().any(|argument| argument == "--as-provider");
+    let secret = if as_provider {
+        key("ABSL_PROVIDER_KEY")?
+    } else {
+        key("ABSL_COMMITTEE_KEY")?
+    };
+    let me = public_key(&secret);
+    if (as_provider && me != pool.provider_key)
+        || (!as_provider && !pool.committee_keys.contains(&me))
+    {
+        return Err("this key is not the pool's provider or one of its key holders".to_owned());
+    }
+    let daemon = daemon_flag(arguments)?;
+    let target =
+        decode_hex(required(arguments, "--target-script")?).ok_or("--target-script is not hex")?;
+    let change = flag(arguments, "--change-script")?
+        .map(|text| decode_hex(text).ok_or("--change-script is not hex"))
+        .transpose()?;
+    let (sighashes, _) = checked_move(&daemon, &pool_id, &pool, &target, change.as_deref())?;
+    let signed = send_release_signatures(&daemon, &pool_id, &secret, &sighashes)?;
+    println!(
+        "Signed the move of pool {}: {} note(s). Notes complete: {}",
+        hex(&pool_id),
+        sighashes.len(),
+        signed["release"]["complete"]
+    );
+    Ok(())
+}
+
+/// `abslctl move-finish`: the provider sends its wallet's signature on its
+/// own coin.
+pub fn move_finish_command(arguments: &[String]) -> Result<(), String> {
+    refuse_unknown(arguments, &["--pool", "--signed-tx", "--daemon"])?;
+    let pool_id = fixed32(required(arguments, "--pool")?, "--pool")?;
+    let daemon = daemon_flag(arguments)?;
+    let given = required(arguments, "--signed-tx")?;
+    let raw = std::fs::read_to_string(given)
+        .map(|text| text.trim().to_owned())
+        .unwrap_or_else(|_| given.to_owned());
+    let raw = serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|value| value["hex"].as_str().map(str::to_owned))
+        .unwrap_or(raw);
+    let signed: miniscript::bitcoin::Transaction = miniscript::bitcoin::consensus::deserialize(
+        &decode_hex(&raw).ok_or("--signed-tx is not transaction hex")?,
+    )
+    .map_err(|_| "--signed-tx does not decode as a transaction")?;
+    let secret = key("ABSL_PROVIDER_KEY")?;
+    let exit = expect(
+        request(
+            "GET",
+            &daemon,
+            &format!("/v1/pools/{}/exit", hex(&pool_id)),
+            &[],
+            "",
+        )?,
+        &[200],
+    )?;
+    let note_inputs = usize::try_from(
+        exit["move"]["note_inputs"]
+            .as_u64()
+            .ok_or("no move is out")?,
+    )
+    .map_err(|_| "too many notes")?;
+    let inputs: Vec<Value> = signed
+        .input
+        .iter()
+        .enumerate()
+        .skip(note_inputs)
+        .map(|(index, input)| {
+            json!({
+                "index": index,
+                "witness": input.witness.iter().map(hex).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    if inputs.is_empty()
+        || inputs
+            .iter()
+            .any(|input| input["witness"].as_array().is_none_or(Vec::is_empty))
+    {
+        return Err("the wallet did not sign every one of your coins".to_owned());
+    }
+    let (status, answer) = post_signed(
+        &daemon,
+        &format!("/v1/pools/{}/exit/move/witnesses", hex(&pool_id)),
+        &json!({"inputs": inputs}),
+        &secret,
+    )?;
+    if status != 202 {
+        return Err(refused(status, &answer));
+    }
+    if answer["release"]["signed_transaction_hex"].is_string() {
+        println!(
+            "Complete: the service broadcasts it. Move transaction {}",
+            answer["release"]["txid"].as_str().unwrap_or_default()
+        );
+    } else {
+        println!("Your coin's signature is in; the move still waits for the key holders.");
+    }
+    Ok(())
+}

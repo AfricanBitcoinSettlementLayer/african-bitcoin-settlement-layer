@@ -242,3 +242,19 @@ fn a_top_up_brings_one_short_note_back_and_replaces_lost_ones() {
         .is_err()
     );
 }
+
+#[test]
+fn the_gauges_per_order_refund_size_bounds_every_real_refund() {
+    use absl_adapters::note_refund::{MAX_REFUND_SCRIPT_LEN, note_refund_vbytes};
+    use absl_engine::capacity::PER_ORDER_REFUND_VBYTES;
+    // Every stage's committee, one or two notes, the longest payer script.
+    for (key_holders, threshold) in [(3, 2), (5, 4), (9, 6)] {
+        for inputs in [1, 2] {
+            let size = note_refund_vbytes(key_holders, threshold, inputs, MAX_REFUND_SCRIPT_LEN);
+            assert!(
+                size <= PER_ORDER_REFUND_VBYTES,
+                "{key_holders} key holders, {inputs} notes: {size} vbytes"
+            );
+        }
+    }
+}

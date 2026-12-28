@@ -116,6 +116,10 @@ const REFUND_BUMP_AFTER_SECONDS: u64 = 30;
 type Step<T> = Result<T, String>;
 
 fn main() {
+    if std::env::args().any(|argument| argument == "--sandbox") {
+        sandbox_main();
+        return;
+    }
     match run() {
         Ok(()) => println!("\nDAEMON RUN PASSED: every step held."),
         Err(error) => {
@@ -125,11 +129,192 @@ fn main() {
     }
 }
 
+/// Settings the sandbox gives the run in place of the environment.
+static OVERRIDES: std::sync::OnceLock<Vec<(&'static str, String)>> = std::sync::OnceLock::new();
+
+fn sandbox() -> bool {
+    OVERRIDES.get().is_some()
+}
+
+/// `--sandbox`: a test setup on this machine in one command. It makes a
+/// fresh private Signet with two nodes of its own, then runs the first
+/// seven steps of the run: a sequencer, providers and a payer admitted, a
+/// funded pool registered with its key holders signing blocks, and one
+/// order accepted with its refund signed in advance and its offer
+/// accepted. Then it stops and keeps everything running until Enter.
+fn sandbox_main() {
+    let nodes = match sandbox_nodes() {
+        Ok(nodes) => nodes,
+        Err(error) => {
+            println!("\nSANDBOX FAILED: {error}");
+            std::process::exit(1);
+        }
+    };
+    let outcome = run();
+    for node in &nodes.dirs {
+        let _ = Command::new(&nodes.cli)
+            .arg(format!("-datadir={}", node.display()))
+            .arg("stop")
+            .output();
+    }
+    match outcome {
+        Ok(()) => println!(
+            "\nSandbox stopped. Its nodes and files stay in {}",
+            nodes.base.display()
+        ),
+        Err(error) => {
+            println!("\nSANDBOX FAILED: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+struct SandboxNodes {
+    cli: PathBuf,
+    base: PathBuf,
+    dirs: Vec<PathBuf>,
+}
+
+/// Make and start the sandbox's two nodes on a new private Signet, and
+/// mine its first 110 blocks so the wallet has coins to spend.
+fn sandbox_nodes() -> Step<SandboxNodes> {
+    let home = std::env::var("HOME").map_err(|_| "HOME is not set".to_owned())?;
+    let cli = PathBuf::from(setting(
+        "ABSL_LIVE_BITCOIN_CLI",
+        format!("{home}/bitcoin/bin/bitcoin-cli"),
+    ));
+    let bitcoind = PathBuf::from(setting(
+        "ABSL_LIVE_BITCOIND",
+        cli.with_file_name("bitcoind").display().to_string(),
+    ));
+    for binary in [&cli, &bitcoind] {
+        if !binary.is_file() {
+            return Err(format!(
+                "{} is missing: install Bitcoin Core 31.0 or newer, or set ABSL_LIVE_BITCOIN_CLI and ABSL_LIVE_BITCOIND",
+                binary.display()
+            ));
+        }
+    }
+    let started = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(fail("clock"))?
+        .as_secs();
+    let base = PathBuf::from(setting(
+        "ABSL_SANDBOX_DIR",
+        format!("{home}/absl-sandbox/{started}"),
+    ));
+    println!("Sandbox: a fresh private Signet in {}", base.display());
+    // Ports of their own, so a sandbox never meets a Signet run's nodes.
+    let nodes = [
+        (39333_u16, 39332_u16, None),
+        (39343, 39342, Some(39333_u16)),
+    ];
+    let mut dirs = Vec::new();
+    for (index, (port, rpcport, peer)) in nodes.iter().enumerate() {
+        let dir = base.join(format!("node{}", index + 1));
+        std::fs::create_dir_all(&dir).map_err(fail("sandbox directory"))?;
+        let mut conf = format!(
+            "signet=1\n[signet]\nsignetchallenge=51\ntxindex=1\ntxospenderindex=1\nserver=1\nport={port}\nrpcport={rpcport}\nfallbackfee=0.0001\n"
+        );
+        if let Some(peer) = peer {
+            conf.push_str(&format!("addnode=127.0.0.1:{peer}\n"));
+        }
+        std::fs::write(dir.join("bitcoin.conf"), conf).map_err(fail("bitcoin.conf"))?;
+        let status = Command::new(&bitcoind)
+            .arg(format!("-datadir={}", dir.display()))
+            .arg("-daemon")
+            .status()
+            .map_err(fail("bitcoind"))?;
+        if !status.success() {
+            return Err(format!("bitcoind did not start for {}", dir.display()));
+        }
+        dirs.push(dir);
+    }
+    let call = |dir: &Path, arguments: &[&str]| -> Step<String> {
+        let output = Command::new(&cli)
+            .arg(format!("-datadir={}", dir.display()))
+            .arg("-rpcclienttimeout=0")
+            .args(arguments)
+            .output()
+            .map_err(fail("bitcoin-cli"))?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+        }
+    };
+    for dir in &dirs {
+        let mut up = false;
+        for _ in 0..60 {
+            if call(dir, &["getblockchaininfo"]).is_ok() {
+                up = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        if !up {
+            return Err(format!("the node in {} did not answer", dir.display()));
+        }
+    }
+    call(&dirs[0], &["createwallet", "test"])?;
+    let address = call(
+        &dirs[0],
+        &["-rpcwallet=test", "getnewaddress", "", "bech32"],
+    )?;
+    println!("Sandbox: mining the first 110 blocks...");
+    let mut height = 0_u32;
+    while height < 110 {
+        call(
+            &dirs[0],
+            &["generatetoaddress", "10", &address, MINING_TRIES],
+        )?;
+        let info: Value = serde_json::from_str(&call(&dirs[0], &["getblockchaininfo"])?)
+            .map_err(fail("chain info"))?;
+        height = info["blocks"]
+            .as_u64()
+            .and_then(|blocks| u32::try_from(blocks).ok())
+            .ok_or("the node shows no height")?;
+    }
+    // Node 2 fetches the blocks from node 1; wait until both show the same
+    // tip, then a moment more.
+    let tip = |dir: &Path| -> Option<String> {
+        let info: Value = serde_json::from_str(&call(dir, &["getblockchaininfo"]).ok()?).ok()?;
+        info["bestblockhash"].as_str().map(str::to_owned)
+    };
+    let mut agreed = false;
+    for _ in 0..120 {
+        if tip(&dirs[0]).is_some() && tip(&dirs[0]) == tip(&dirs[1]) {
+            agreed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    if !agreed {
+        return Err("the sandbox's two nodes did not agree on a tip within two minutes".to_owned());
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    let _ = OVERRIDES.set(vec![
+        ("ABSL_LIVE_NODE1_DIR", dirs[0].display().to_string()),
+        ("ABSL_LIVE_NODE2_DIR", dirs[1].display().to_string()),
+        ("ABSL_LIVE_NODE1_RPC", "127.0.0.1:39332".to_owned()),
+        ("ABSL_LIVE_NODE2_RPC", "127.0.0.1:39342".to_owned()),
+        ("ABSL_LIVE_WALLET", "test".to_owned()),
+        ("ABSL_LIVE_DAEMON_BIND", "127.0.0.1:18190".to_owned()),
+    ]);
+    Ok(SandboxNodes { cli, base, dirs })
+}
+
 fn fail<E: std::fmt::Debug>(what: &'static str) -> impl Fn(E) -> String {
     move |error| format!("{what}: {error:?}")
 }
 
 fn setting(name: &str, default: String) -> String {
+    if let Some(value) = OVERRIDES
+        .get()
+        .and_then(|overrides| overrides.iter().find(|(key, _)| *key == name))
+    {
+        return value.1.clone();
+    }
     std::env::var(name)
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -1933,6 +2118,60 @@ fn run() -> Step<()> {
         201,
     )?;
 
+    if sandbox() {
+        let mut key_files = vec![("provider".to_owned(), provider_key_file.clone())];
+        for (index, label) in committee.iter().enumerate() {
+            key_files.push((
+                format!("key holder {}", index + 1),
+                lock_key(label, &keys.secret(label))?,
+            ));
+        }
+        key_files.push((
+            "payer".to_owned(),
+            lock_key("payer", &keys.secret("payer"))?,
+        ));
+        let passphrase = passphrase_file.display().to_string();
+        let ctl_path = abslctl_binary.display().to_string();
+        println!("\nSANDBOX READY");
+        println!("  service        {bind}");
+        println!("  sequencer key  {}", hex(&sequencer_key));
+        println!(
+            "  pool           {pool_hex}, stage {stage}, {} key holders",
+            key_holders
+        );
+        println!("  pool file      {}", entry_file.display());
+        println!(
+            "  open order     {}: {order_sats} sats, its refund signed in advance, the offer accepted",
+            hex(&order_id)
+        );
+        println!("  keys           locked with the passphrase in {passphrase}");
+        for (name, file) in &key_files {
+            println!("    {name:<13}{}", file.display());
+        }
+        let node1_text = chain.wallet.node_dir.display().to_string();
+        println!("  node 1         bitcoin-cli -datadir={node1_text}");
+        println!("\nTry, in another terminal:");
+        println!(
+            "  {ctl_path} check-pool --pool {pool_hex} --sequencer-key {} --daemon {bind}",
+            hex(&sequencer_key)
+        );
+        println!("  {ctl_path} notes --pool {pool_hex} --daemon {bind}");
+        println!(
+            "  ABSL_KEY_PASSPHRASE_FILE={passphrase} ABSL_PROVIDER_KEY_FILE={} \\\n    {ctl_path} report-paid --pool {pool_hex} --order {} --daemon {bind}",
+            provider_key_file.display(),
+            hex(&order_id)
+        );
+        println!(
+            "  bitcoin-cli -datadir={node1_text} generatetoaddress 1 \\\n    $(bitcoin-cli -datadir={node1_text} -rpcwallet=test getnewaddress) 2000000000   # mine a block"
+        );
+        println!(
+            "\nThe service and the key holders keep running. Press Enter to stop the sandbox."
+        );
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        return Ok(());
+    }
+
     // ------------------------------------------------------------------
     step(
         8,
@@ -2632,42 +2871,33 @@ fn run() -> Step<()> {
             count(threshold)
         ),
     );
-    let sighashes_of = |signing: &Value| -> Step<Vec<[u8; 32]>> {
-        signing["sighashes"]
-            .as_array()
-            .ok_or("no sighashes")?
-            .iter()
-            .map(|sighash| -> Step<[u8; 32]> {
-                decode_hex(sighash.as_str().ok_or("sighash")?)?
-                    .try_into()
-                    .map_err(|_| "a sighash is not 32 bytes".to_owned())
-            })
-            .collect::<Step<_>>()
+    // Each key holder signs with abslctl sign-refund, which checks the
+    // decision, the payer's committed script, the order's notes and the
+    // fee before it signs every input.
+    let sign_refund_as = |label: &str| -> Step<Value> {
+        let committee_key_file = lock_key(label, &keys.secret(label))?;
+        let printed = ctl(
+            &[
+                "sign-refund",
+                "--pool",
+                &pool_hex,
+                "--order",
+                &hex(&order_id),
+                "--pool-file",
+                &entry_file.display().to_string(),
+                "--sequencer-key",
+                &hex(&sequencer_key),
+                "--daemon",
+                &bind,
+            ],
+            &[("ABSL_COMMITTEE_KEY_FILE", committee_key_file.as_path())],
+        )?;
+        if label == committee[0] {
+            show(&printed);
+        }
+        let (_, now) = api.get(&format!("{order_path}/refund"))?;
+        Ok(now)
     };
-    let sighashes = sighashes_of(&signing)?;
-    // A key holder signs every input: one per note the refund spends.
-    let sign_refund_with = |label: &str, sighashes: &[[u8; 32]]| -> Step<Value> {
-        let signatures: Vec<String> = sighashes
-            .iter()
-            .map(|sighash| {
-                hex(&secp
-                    .sign_schnorr_no_aux_rand(
-                        &secp256k1::Message::from_digest(*sighash),
-                        &Keypair::from_secret_key(&secp, &keys.secret(label)),
-                    )
-                    .serialize())
-            })
-            .collect();
-        api.post(
-            &format!("{order_path}/refund/signatures"),
-            &json!({
-                "committee_key_hex": hex(&keys.public(label)),
-                "signatures_hex": signatures,
-            }),
-            202,
-        )
-    };
-    let sign_refund_as = |label: &str| sign_refund_with(label, &sighashes);
     // One key holder short of the threshold completes nothing.
     let mut short_of = Value::Null;
     for label in &committee[..threshold - 1] {
@@ -2752,10 +2982,9 @@ fn run() -> Step<()> {
             "the refund sat in no block, so the daemon put out the next one the provider signed in advance: miner fee {miner_fee} -> {bumped_fee} sats"
         ),
     )?;
-    let bumped_sighashes = sighashes_of(&bumped)?;
     let mut resigned = Value::Null;
     for label in &committee[..threshold] {
-        resigned = sign_refund_with(label, &bumped_sighashes)?;
+        resigned = sign_refund_as(label)?;
     }
     check(
         resigned["complete"] == true,
@@ -5076,34 +5305,40 @@ fn run() -> Step<()> {
             .map_err(fail("change address"))?
             .assume_checked()
             .script_pubkey();
-        let move_route = format!("{full_path}/exit/move");
-        let move_body = json!({
-            "target_script_pubkey_hex": hex(&to_script),
-            "target_key_holders": to_key_holders,
-            "inputs": [{"txid": coin_txid, "vout": coin_vout}],
-            "change_script_pubkey_hex": hex(change_script.as_bytes()),
-        });
-        let (move_code, opened) =
-            api3.post_signed(&move_route, &move_body, &keys.secret("provider"))?;
-        if move_code != 201 {
-            return Err(format!(
-                "the move was not opened: {move_code} {opened}\ndaemon log:\n{}",
-                daemon3.log_tail()
-            ));
-        }
+        // The provider opens the move with abslctl move-up, which checks it
+        // and signs for the notes.
+        let entry_text = entry_file.display().to_string();
+        let to_script_hex = hex(&to_script);
+        let change_hex = hex(change_script.as_bytes());
+        let holders_text = to_key_holders.to_string();
+        let coin_text = format!("{coin_txid}:{coin_vout}");
+        show(&ctl(
+            &[
+                "move-up",
+                "--pool",
+                &full_hex,
+                "--pool-file",
+                &entry_text,
+                "--target-script",
+                &to_script_hex,
+                "--target-key-holders",
+                &holders_text,
+                "--coin",
+                &coin_text,
+                "--change-script",
+                &change_hex,
+                "--daemon",
+                &standby_service,
+            ],
+            &[("ABSL_PROVIDER_KEY_FILE", provider_key_file.as_path())],
+        )?);
+        let (_, opened) = api3.get(&format!("{full_path}/exit"))?;
         let release = &opened["release"];
         let moving = &opened["move"];
-        let move_sighashes: Vec<[u8; 32]> = release["sighashes"]
+        let move_sighashes = release["sighashes"]
             .as_array()
             .ok_or("no move sighashes")?
-            .iter()
-            .map(|sighash| {
-                decode_hex(sighash.as_str().unwrap_or_default())
-                    .ok()
-                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-                    .ok_or("a move sighash is not 32 bytes".to_owned())
-            })
-            .collect::<Step<_>>()?;
+            .clone();
         let note_inputs = moving["note_inputs"].as_u64().ok_or("no note inputs")? as usize;
         // Stages two and three both start at 2,000,000 sats.
         let to_sats: u64 = 2_000_000;
@@ -5118,58 +5353,42 @@ fn run() -> Step<()> {
                 count(to_key_holders)
             ),
         )?;
-        let unsigned_move: Transaction = deserialize(&decode_hex(
-            release["raw_transaction_hex"]
-                .as_str()
-                .ok_or("no move transaction")?,
-        )?)
-        .map_err(fail("move transaction"))?;
-        let sign_move = |label: &str| -> Step<Value> {
-            let keypair = Keypair::from_secret_key(&secp, &keys.secret(label));
-            let signatures: Vec<String> = move_sighashes
-                .iter()
-                .map(|sighash| {
-                    hex(&secp
-                        .sign_schnorr_no_aux_rand(
-                            &secp256k1::Message::from_digest(*sighash),
-                            &keypair,
-                        )
-                        .serialize())
-                })
-                .collect();
-            api3.post(
-                &format!("{full_path}/exit/signatures"),
-                &json!({
-                    "committee_key_hex": hex(&keys.public(label)),
-                    "signatures_hex": signatures,
-                }),
-                202,
-            )
-        };
-        let mut signed_move = Value::Null;
-        for label in committee[..threshold]
-            .iter()
-            .map(String::as_str)
-            .chain(["provider"])
-        {
-            signed_move = sign_move(label)?;
+        let raw_move = release["raw_transaction_hex"]
+            .as_str()
+            .ok_or("no move transaction")?
+            .to_owned();
+        let unsigned_move: Transaction =
+            deserialize(&decode_hex(&raw_move)?).map_err(fail("move transaction"))?;
+        // Each key holder checks the move with abslctl sign-move and signs.
+        for label in &committee[..threshold] {
+            let committee_key_file = lock_key(label, &keys.secret(label))?;
+            ctl(
+                &[
+                    "sign-move",
+                    "--pool",
+                    &full_hex,
+                    "--pool-file",
+                    &entry_text,
+                    "--target-script",
+                    &to_script_hex,
+                    "--change-script",
+                    &change_hex,
+                    "--daemon",
+                    &standby_service,
+                ],
+                &[("ABSL_COMMITTEE_KEY_FILE", committee_key_file.as_path())],
+            )?;
         }
+        let (_, signed_move) = api3.get(&format!("{full_path}/exit"))?;
         check(
             signed_move["release"]["complete"] == true
                 && signed_move["release"]["signed_transaction_hex"].is_null(),
-            "the old key holders and the provider signed the notes; the move waits for the provider's own coin",
+            "the old key holders (abslctl sign-move) and the provider signed the notes, each after checking the move; it waits for the provider's own coin",
         )?;
-        // The provider's wallet signs its own coin, as for a top-up; the notes
-        // it cannot sign.
-        let psbt = chain.wallet.call(
-            false,
-            &[
-                "converttopsbt",
-                release["raw_transaction_hex"]
-                    .as_str()
-                    .ok_or("no move transaction")?,
-            ],
-        )?;
+        // The provider's wallet signs its own coin, as for a top-up; the
+        // signature goes in with abslctl move-finish, given the transaction
+        // with the wallet's witness on the provider's input.
+        let psbt = chain.wallet.call(false, &["converttopsbt", &raw_move])?;
         let psbt = chain.wallet.call(false, &["utxoupdatepsbt", &psbt])?;
         let processed: Value =
             serde_json::from_str(&chain.wallet.call(true, &["walletprocesspsbt", &psbt])?)
@@ -5180,7 +5399,7 @@ fn run() -> Step<()> {
                 .call(false, &["decodepsbt", field(&processed, "psbt")?])?,
         )
         .map_err(fail("decoded PSBT"))?;
-        let mut witnesses = Vec::new();
+        let mut wallet_signed = unsigned_move.clone();
         for index in note_inputs..unsigned_move.input.len() {
             let signed_input = &decoded["inputs"][index];
             let witness: Vec<String> = match signed_input["final_scriptwitness"].as_array() {
@@ -5196,16 +5415,30 @@ fn run() -> Step<()> {
                     })
                     .ok_or_else(|| format!("the wallet did not sign its coin: {signed_input}"))?,
             };
-            witnesses.push(json!({"index": index, "witness": witness}));
+            wallet_signed.input[index].witness = miniscript::bitcoin::Witness::from_slice(
+                &witness
+                    .iter()
+                    .map(|item| decode_hex(item))
+                    .collect::<Step<Vec<_>>>()?,
+            );
         }
-        let (witness_code, with_witness) = api3.post_signed(
-            &format!("{move_route}/witnesses"),
-            &json!({"inputs": witnesses}),
-            &keys.secret("provider"),
+        let signed_hex = hex(&miniscript::bitcoin::consensus::serialize(&wallet_signed));
+        ctl(
+            &[
+                "move-finish",
+                "--pool",
+                &full_hex,
+                "--signed-tx",
+                &signed_hex,
+                "--daemon",
+                &standby_service,
+            ],
+            &[("ABSL_PROVIDER_KEY_FILE", provider_key_file.as_path())],
         )?;
+        let (_, with_witness) = api3.get(&format!("{full_path}/exit"))?;
         check(
-            witness_code == 202 && with_witness["release"]["signed_transaction_hex"].is_string(),
-            "the provider sends its coin's witness: the move is ready",
+            with_witness["release"]["signed_transaction_hex"].is_string(),
+            "the provider sends its coin's signature with abslctl move-finish: the move is ready",
         )?;
         let release_txid_shown = with_witness["release"]["txid"]
             .as_str()

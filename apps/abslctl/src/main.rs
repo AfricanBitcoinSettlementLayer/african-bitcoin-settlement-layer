@@ -215,6 +215,45 @@ For a pool's provider and its key holders:
     opens it and signs for the pool's note, the provider's wallet signs its
     coins, `top-up-finish` sends those signatures, and each key holder runs
     `sign-top-up`.
+
+For a provider's admission, rails and orders (see docs/provider-first-pool.md):
+
+  abslctl provider-admission --chain-genesis <hash> --registrar-key <key>
+                             --identity <hex> [--days <n>] --out <file>
+  abslctl admit-provider --admission <file>
+  abslctl publish-rails --chain-genesis <hash> --rail <name>:<CUR>:<proof> ...
+  abslctl seat --chain-genesis <hash> --pool-provider-key <key> [--out <file>]
+  abslctl presign-refund --pool <id> --order <id> --pool-file <entry.json>
+                         --salt <hex> --script <hex>
+  abslctl send-package --pool <id> --order <id> --invoice <bolt11> ...
+  abslctl report-paid --pool <id> --order <id>
+  abslctl file-statement --pool <id> --order <id> --statement <file>
+  abslctl leave --pool <id>
+  abslctl release --pool <id> --pool-file <entry.json> --payout-script <hex>
+  abslctl move-up --pool <id> --pool-file <entry.json> --target-script <hex>
+                  --target-key-holders <n> --coin <txid>:<vout> --change-script <hex>
+  abslctl move-finish --pool <id> --signed-tx <hex or file>
+
+    Each command that signs checks first, from the pool's entry file and
+    the public record, and refuses anything else: a refund must pay the
+    payer's committed script the order's full amount from the order's own
+    notes; a release must take every free note to the payout script; a move
+    must take every free note to twenty equal notes at the new pool's script,
+    with change and fee from the provider's own coins only. Keys come from
+    ABSL_PROVIDER_KEY_FILE (the registrar's from ABSL_SEQUENCER_KEY_FILE).
+
+For a pool's key holders, each checking before it signs:
+
+  abslctl sign-refund --pool <id> --order <id> --pool-file <entry.json>
+                      --sequencer-key <key>
+  abslctl sign-release --pool <id> --pool-file <entry.json> --payout-script <hex>
+  abslctl sign-move --pool <id> --pool-file <entry.json> --target-script <hex>
+                    [--change-script <hex>]
+
+    sign-refund signs only a full refund the judges decided, to the script
+    the payer committed to in the order a block accepted. All three
+    recompute what they sign. The key comes from ABSL_COMMITTEE_KEY_FILE;
+    with --as-provider, sign-release and sign-move sign as the provider.
 ";
 
 fn main() -> ExitCode {
@@ -251,6 +290,10 @@ fn main() -> ExitCode {
         Some("leave") => provider_order::leave_command(&arguments[1..]),
         Some("release") => provider_order::release_command(&arguments[1..]),
         Some("sign-release") => provider_order::sign_release_command(&arguments[1..]),
+        Some("sign-refund") => provider_order::sign_refund_command(&arguments[1..]),
+        Some("move-up") => provider_order::move_up_command(&arguments[1..]),
+        Some("sign-move") => provider_order::sign_move_command(&arguments[1..]),
+        Some("move-finish") => provider_order::move_finish_command(&arguments[1..]),
         Some("help" | "--help" | "-h") | None => {
             print!("{USAGE}");
             return ExitCode::SUCCESS;

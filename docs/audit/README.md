@@ -95,10 +95,9 @@ In order of what it would cost if it failed.
 
 ## 8. Open findings from the project's own review
 
-Found while writing this pack, and not fixed yet:
+Found while writing this pack, and not fixed yet. (Fixed since: key holders now check refunds and moves before signing, with `abslctl sign-refund` and `sign-move`.)
 
-1. **Key holders sign refunds and moves without a checking command.** For renewals, top-ups and releases, `abslctl sign-renewal`, `sign-top-up` and `sign-release` check the transaction and recompute what they sign; the provider's `presign-refund` checks each refund before signing it. For a key holder's signature on a refund (`POST .../refund/signatures`) and on a move, there is no such command yet: in the Signet run the key holders sign the sighashes the service shows. The script still needs the provider's signature on every spend, and the provider signed only refunds to the payer's committed address in advance, so a lying service cannot use these signatures alone. But a key holder should not sign bytes it has not rebuilt. Planned: `abslctl sign-refund` and `sign-move`, each checking the transaction against the public record and refusing anything that is not the full amount to the committed address, or the agreed move.
-2. **The registrar is the sequencer.** One party admits payers and providers and also orders the record. Splitting the registrar from the sequencer is not built.
+1. **The registrar is the sequencer.** One party admits payers and providers and also orders the record. Splitting the registrar from the sequencer is not built.
 
 ## 9. Test assets a reviewer can use
 

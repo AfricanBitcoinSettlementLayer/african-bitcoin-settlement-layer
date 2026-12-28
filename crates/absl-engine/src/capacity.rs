@@ -82,6 +82,36 @@ pub fn required_fee_reserve_sats(
     Some(at_ceiling.max(at_observed))
 }
 
+/// Size of one order's refund, in virtual bytes, as an upper bound: the
+/// order's notes spent by the provider and six of nine key holders, the
+/// payer's output and the change back to the pool. Refunds are paid one per
+/// order, from the order's own notes; this is two notes, the most an order
+/// is given. A test in `absl-adapters` checks it against the real refund.
+pub const PER_ORDER_REFUND_VBYTES: u64 = 640;
+
+/// Whether refunds signed in advance can still be sure to confirm at this
+/// feerate. They are signed at fixed levels up to the ceiling and cannot be
+/// re-signed at a higher one, so once the observed feerate, with room for
+/// one bump, passes the ceiling, new orders must wait.
+#[must_use]
+pub const fn refunds_signed_in_advance_hold(feerate_sat_per_vb: u64) -> bool {
+    match feerate_sat_per_vb.checked_mul(FEE_GAUGE_HEADROOM) {
+        Some(needed) => feerate_sat_per_vb > 0 && needed <= FEE_CEILING_SAT_PER_VB,
+        None => false,
+    }
+}
+
+/// The most the refunds of `open_orders` orders could cost in miner fees at
+/// the ceiling, one refund per order. The fees come out of each order's own
+/// notes, which were chosen to carry them; this is what the gauge reports,
+/// not a sum taken from the fee reserve. `None` on overflow.
+#[must_use]
+pub fn per_order_refund_fees_sats(open_orders: u64) -> Option<u64> {
+    open_orders
+        .checked_mul(PER_ORDER_REFUND_VBYTES)?
+        .checked_mul(FEE_CEILING_SAT_PER_VB)
+}
+
 /// Current facts required before a wallet can treat capacity as insured.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CapacityConditions {

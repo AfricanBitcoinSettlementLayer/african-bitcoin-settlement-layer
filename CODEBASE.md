@@ -26,7 +26,6 @@ They are kept so their tests still run; nothing new is built on them.
 ## Not built yet
 
 - **Lightning.** Invoices are read and checked, and a payment is proven by its preimage, but no Lightning node is connected. Planned: each provider gives an LNURL-pay link with LUD-21 verify.
-- **A command for moving up a stage**, and **checking commands for key holders on refunds and moves** ([provider guide](docs/provider-first-pool.md)).
 
 ## Tests
 

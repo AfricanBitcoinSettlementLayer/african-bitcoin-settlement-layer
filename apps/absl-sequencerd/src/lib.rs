@@ -3677,7 +3677,22 @@ async fn order_refund(
             code: StatusCode::NOT_FOUND,
             message: "no refund transaction is out for signing for this order",
         })?;
-    Ok(Json(refund_signing_json(&signing)))
+    let mut shown = refund_signing_json(&signing);
+    // What a key holder needs to check the destination before it signs:
+    // the payer's signed request and the opening of its refund commitment.
+    // The refund pays this script on chain, so nothing new is disclosed.
+    if let Some((intent, salt, script)) = state
+        .store
+        .refund_opening(pool_id, order_id)
+        .map_err(map_store_error)?
+    {
+        shown["refund_opening"] = json!({
+            "intent_hex": encode_hex(&intent),
+            "salt_hex": encode_hex(&salt),
+            "script_pubkey_hex": encode_hex(&script),
+        });
+    }
+    Ok(Json(shown))
 }
 
 #[derive(Deserialize)]

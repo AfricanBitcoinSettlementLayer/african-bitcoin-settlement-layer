@@ -56,6 +56,17 @@ cd ../absl-payer-ts && npm install && npm test
 
 The tests use fixed test keys and stand-in nodes; nothing touches a real network. The run against real Bitcoin Core nodes on Signet is described in [`docs/ABSL_SIGNET_LIVE_RUN.md`](docs/ABSL_SIGNET_LIVE_RUN.md).
 
+## Try it on your machine
+
+With Bitcoin Core 31.0 or newer installed, one command sets up a whole test network on your machine: a fresh private Signet with two nodes, a sequencer, a funded pool with three key holders signing its blocks, and an open order. It then waits, so you can try the commands it prints against it; Enter stops it.
+
+```bash
+cargo build -p absl-sequencerd -p abslctl
+cargo run -p absl-sequencerd --example signet_daemon_run -- --sandbox
+```
+
+See [the sandbox](docs/ABSL_SIGNET_LIVE_RUN.md#the-sandbox).
+
 ## What ABSL cannot prove
 
 ABSL cannot see whether local money was delivered; judges decide on the two sides' statements. A signature shows who signed, not that they told the truth. Collateral is real only as far as the Bitcoin nodes show it. Who is one business, and who is a real provider, rests on the registrar's word.
