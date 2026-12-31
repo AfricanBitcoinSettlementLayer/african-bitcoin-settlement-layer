@@ -23,7 +23,7 @@
 - [Architecture: engineering view](ABSL_CURRENT_ARCHITECTURE.md): programs, timers, data and trust boundaries
 - [What tests cover what](ABSL_CODEBASE_AS_BUILT.md)
 - [The sequencer service](ABSL_SEQUENCER_REFERENCE.md): settings and every route
-- [Running ABSL on a private Signet](ABSL_SIGNET_LIVE_RUN.md) and [the Bitcoin Core nodes](ABSL_LOCAL_BITCOIN_CORE.md)
+- [Running ABSL on a private Signet](ABSL_SIGNET_LIVE_RUN.md) and [the Bitcoin Core nodes](ABSL_LOCAL_BITCOIN_CORE.md), with [troubleshooting](troubleshooting.md)
 - Engineering notes per block: [judging](ABSL_BLOCK5_DISPUTE_ENGINE.md), [the case record](ABSL_BLOCK6_CASE_SERVICE.md), [Bitcoin collateral](ABSL_BLOCK7_BITCOIN.md)
 - [The build plan](ABSL_OPEN_LEDGER_BLOCK_PLAN.md)
 

@@ -4,7 +4,7 @@ ABSL is an open protocol, with a prototype in Rust, for settling Bitcoin-to-loca
 
 **Last updated:** 27 December 2026.
 
-**Status:** a prototype on a private Signet, Bitcoin's test network. The whole lifecycle, from a pool's funding through an order, an appeal, judging, a refund on Bitcoin, a sequencer fault, a handover and a takeover, runs end to end against two Bitcoin Core nodes with the real services, at stages 1 and 3. Lightning is not connected yet: in the runs, the run itself plays the provider's Lightning node. ABSL has not been audited and must not hold real funds.
+**Status:** a prototype on a private Signet, Bitcoin's test network. The whole lifecycle, from a pool's funding through an order, an appeal, judging, a refund on Bitcoin, a sequencer fault, a handover and a takeover, runs end to end against two Bitcoin Core nodes with the real services, at stages 1 and 3. With `ABSL_LIVE_LND=1` the runs use two real LND nodes: the order's invoice comes from the provider's LNURL-pay link, the payer's node pays it over a channel, and anyone can confirm the payment at its LUD-21 verify URL. ABSL has not been audited and must not hold real funds.
 
 **What is done and what is left:** [STATUS.md](STATUS.md). It is the newest page; if any other page says something different, STATUS.md is right.
 
@@ -65,7 +65,7 @@ cargo build -p absl-sequencerd -p abslctl
 cargo run -p absl-sequencerd --example signet_daemon_run -- --sandbox
 ```
 
-See [the sandbox](docs/ABSL_SIGNET_LIVE_RUN.md#the-sandbox).
+See [the sandbox](docs/ABSL_SIGNET_LIVE_RUN.md#the-sandbox), and [Troubleshooting](docs/troubleshooting.md) if a run fails.
 
 ## What ABSL cannot prove
 

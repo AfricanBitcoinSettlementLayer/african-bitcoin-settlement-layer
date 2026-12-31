@@ -29,7 +29,7 @@
 
 ## Next, in order
 
-1. **Lightning.** Each provider gives an LNURL-pay link with LUD-21 verify; the preimage stays the proof in a dispute. A real Lightning node (LND) in the Signet run.
+1. **Lightning on Signet.** Built: each provider's LNURL-pay link with LUD-21 verify, from its LND node; the preimage stays the proof in a dispute. Left: the Signet run with real LND nodes, stages 1 and 3.
 2. **Open testing:** others run the [sandbox](ABSL_SIGNET_LIVE_RUN.md#the-sandbox) and the Signet run, try to break them and report what they find.
 3. **Grants**, with tested code in hand, mainly for the outside audit.
 4. **An outside audit**, starting from the [audit pack](audit/README.md).

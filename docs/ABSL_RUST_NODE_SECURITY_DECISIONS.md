@@ -13,7 +13,7 @@
 | G5 — decision to Bitcoin | Closed: a decision for refund leads to the refund signed in advance, completed by the key holders after a 144-block round. Key holders have no checking command for it yet (audit pack, section 8). |
 | G6 — collateral checked before it counts | Closed: two nodes, a monitor, pauses and halts, reorg handling, and `check-pool --node-rpc` for anyone. Run on Signet; nodes run by different people not yet. |
 | G7 — service security and operations | Mostly closed: TLS, request limits, signed requests, locked keys, backups, a watchdog, standbys and fault proofs. Scheduled off-machine backups are not built. |
-| G8 — Lightning | Open in part: the service reads invoices and checks the preimage; no Lightning node is connected. LNURL-pay with LUD-21 verify is next. |
+| G8 — Lightning | Built: LND over REST with a pinned certificate, the provider's LNURL-pay link with LUD-21 verify, and the payer's node paying over a channel. Open: the LUD-06 metadata check. |
 
 The independent TypeScript verifier this page asked for (section 1) exists in `clients/absl-verify-ts`. The Node.js integration layer it describes was not built: payers use the TypeScript payer SDK, which signs with the payer's own key.
 

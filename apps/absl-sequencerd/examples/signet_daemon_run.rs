@@ -129,6 +129,63 @@ fn main() {
     }
 }
 
+/// The provider's and the payer's LND nodes, when ABSL_LIVE_LND=1.
+struct LndNodes {
+    provider: [(&'static str, PathBuf); 3],
+    payer: [(&'static str, PathBuf); 3],
+}
+
+impl LndNodes {
+    fn provider_env(&self) -> Vec<(&'static str, &Path)> {
+        self.provider
+            .iter()
+            .map(|(name, value)| (*name, value.as_path()))
+            .collect()
+    }
+    fn payer_env(&self) -> Vec<(&'static str, &Path)> {
+        self.payer
+            .iter()
+            .map(|(name, value)| (*name, value.as_path()))
+            .collect()
+    }
+}
+
+fn lnd_nodes() -> Step<Option<LndNodes>> {
+    if setting("ABSL_LIVE_LND", String::new()) != "1" {
+        return Ok(None);
+    }
+    let home = std::env::var("HOME").map_err(|_| "HOME is not set".to_owned())?;
+    let node = |name: &str, port: &str| -> Step<[(&'static str, PathBuf); 3]> {
+        let dir = PathBuf::from(setting(
+            &format!("ABSL_LIVE_LND_{}_DIR", name.to_uppercase()),
+            format!("{home}/absl-signet/lnd-{name}"),
+        ));
+        let rest = setting(
+            &format!("ABSL_LIVE_LND_{}_REST", name.to_uppercase()),
+            format!("https://127.0.0.1:{port}"),
+        );
+        let macaroon = dir.join("data/chain/bitcoin/signet/admin.macaroon");
+        let cert = dir.join("tls.cert");
+        for file in [&macaroon, &cert] {
+            if !file.is_file() {
+                return Err(format!(
+                    "ABSL_LIVE_LND=1 but {} is missing: is the {name} LND node set up?",
+                    file.display()
+                ));
+            }
+        }
+        Ok([
+            ("ABSL_LND_REST", PathBuf::from(rest)),
+            ("ABSL_LND_MACAROON_FILE", macaroon),
+            ("ABSL_LND_TLS_CERT", cert),
+        ])
+    };
+    Ok(Some(LndNodes {
+        provider: node("provider", "8080")?,
+        payer: node("payer", "8081")?,
+    }))
+}
+
 /// Settings the sandbox gives the run in place of the environment.
 static OVERRIDES: std::sync::OnceLock<Vec<(&'static str, String)>> = std::sync::OnceLock::new();
 
@@ -1801,13 +1858,96 @@ fn run() -> Step<()> {
     let request_commitment = relayed_intent
         .request_commitment()
         .map_err(fail("request commitment"))?;
-    let created = unix_now();
     // The provider's Lightning node makes the invoice. Only that node knows
-    // the preimage; the invoice carries its hash. The run stands in for the
-    // node, so it holds the preimage and hands it to the payer when "paid".
-    let preimage = keys.bytes("payment-preimage");
-    let payment_hash: [u8; 32] = Sha256::digest(preimage).into();
+    // the preimage; the invoice carries its hash. With ABSL_LIVE_LND=1 the
+    // provider's own LND node makes it (abslctl lnd-invoice) and the payer's
+    // LND node pays it over their channel. Without, the run stands in for
+    // the node: it holds the preimage and hands it to the payer when "paid".
+    let lnd = lnd_nodes()?;
+    // With LND, the provider serves an LNURL-pay link from its node
+    // (absl-providerd), and the order's invoice comes through it, with a
+    // LUD-21 verify URL that anyone can later ask whether it was paid.
+    let _lnurl_service = match &lnd {
+        Some(nodes) => {
+            let mut command = Command::new(daemon_binary.with_file_name("absl-providerd"));
+            command
+                .env("ABSL_LNURL_BIND", "127.0.0.1:18300")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            for (name, value) in nodes.provider_env() {
+                command.env(name, value);
+            }
+            let mut child = command.spawn().map_err(fail("absl-providerd"))?;
+            // A newly built program can take several seconds to start the
+            // first time: wait until it listens.
+            let mut listening = false;
+            for _ in 0..120 {
+                if std::net::TcpStream::connect("127.0.0.1:18300").is_ok() {
+                    listening = true;
+                    break;
+                }
+                if let Ok(Some(status)) = child.try_wait() {
+                    return Err(format!(
+                        "absl-providerd stopped at once ({status}): is port 18300 in use, or the provider's LND node down?"
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            if !listening {
+                let _ = child.kill();
+                return Err(
+                    "absl-providerd did not start listening on 127.0.0.1:18300 within a minute"
+                        .to_owned(),
+                );
+            }
+            Some(Signers {
+                children: vec![child],
+                logs: Vec::new(),
+            })
+        }
+        None => None,
+    };
+    let mut verify_url = String::new();
+    let real_invoice = match &lnd {
+        Some(nodes) => {
+            let printed = ctl(
+                &[
+                    "lnurl-invoice",
+                    "--lnurl",
+                    "http://127.0.0.1:18300/.well-known/lnurlp/pay",
+                    "--sats",
+                    &order_sats.to_string(),
+                ],
+                &nodes.provider_env(),
+            )?;
+            let mut lines = printed.lines();
+            let bolt11 = lines.next().unwrap_or_default().trim().to_owned();
+            verify_url = lines.next().unwrap_or_default().trim().to_owned();
+            let decoded = decode_bolt11(&bolt11).map_err(fail("LND invoice"))?;
+            check(
+                decoded.network == InvoiceNetwork::Signet
+                    && decoded.invoice.amount_sats == order_sats
+                    && verify_url.starts_with("http"),
+                "the order's invoice comes from the provider's LNURL-pay link, made by its LND node, with a LUD-21 verify URL (abslctl lnurl-invoice)",
+            )?;
+            Some((bolt11, decoded.invoice))
+        }
+        None => None,
+    };
+    let created = real_invoice
+        .as_ref()
+        .map_or_else(unix_now, |(_, decoded)| decoded.created_at);
+    let mut preimage = keys.bytes("payment-preimage");
+    let payment_hash: [u8; 32] = real_invoice.as_ref().map_or_else(
+        || Sha256::digest(preimage).into(),
+        |(_, decoded)| decoded.payment_hash,
+    );
     let invoice = |amount_sats: u64| {
+        if let Some((bolt11, _)) = &real_invoice {
+            if amount_sats == order_sats {
+                return Ok(bolt11.clone());
+            }
+        }
         sign_invoice(
             InvoiceNetwork::Signet,
             amount_sats,
@@ -1827,15 +1967,19 @@ fn run() -> Step<()> {
         invoice_payment_hash: payment_hash,
         sats_amount: order_sats,
         invoice_created_at: created,
-        invoice_expiry: created + 600,
+        invoice_expiry: real_invoice
+            .as_ref()
+            .map_or(created + 600, |(_, decoded)| decoded.expires_at),
         window_seconds: 900,
         refund_onchain_commit: relayed_intent.intent.refund_commitment,
         collateral_set_hash: pool_id,
         collateral_policy_hash: policy_hash,
         provider_key_epoch: 1,
         log_key_ref: provider_key,
-        ln_payee_node_id: PublicKey::from_secret_key(&secp, &keys.secret("lightning-node"))
-            .serialize(),
+        ln_payee_node_id: real_invoice.as_ref().map_or_else(
+            || PublicKey::from_secret_key(&secp, &keys.secret("lightning-node")).serialize(),
+            |(_, decoded)| decoded.payee_node_id,
+        ),
         parameter_set_hash: keys.bytes("parameters"),
     };
     let terms_digest = terms.digest().map_err(fail("terms digest"))?;
@@ -2177,6 +2321,53 @@ fn run() -> Step<()> {
         8,
         "The provider reports the fiat as paid; the payer says it never arrived and appeals",
     );
+    if let Some(nodes) = &lnd {
+        // The payer's LND node pays over its channel to the provider and
+        // gets the preimage; the provider's node shows the invoice settled.
+        let printed = ctl(
+            &["lnd-pay", "--invoice", &invoice(order_sats)?],
+            &nodes.payer_env(),
+        )?;
+        let paid: [u8; 32] = decode_hex(printed.trim())?
+            .try_into()
+            .map_err(|_| "lnd-pay printed no preimage".to_owned())?;
+        // The provider's node marks the invoice settled a moment after the
+        // payer's node has the preimage: ask a few times.
+        let mut state = String::new();
+        for _ in 0..20 {
+            state = ctl(
+                &["lnd-invoice-state", "--payment-hash", &hex(&payment_hash)],
+                &nodes.provider_env(),
+            )?;
+            if state.starts_with("settled") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        if !state.starts_with(&format!("settled {order_sats} sats")) {
+            println!("        the provider's node says: {}", state.trim());
+        }
+        check(
+            <[u8; 32]>::from(Sha256::digest(paid)) == payment_hash
+                && state.starts_with(&format!("settled {order_sats} sats")),
+            "the payer's LND node paid the invoice over its channel (abslctl lnd-pay) and holds the preimage; the provider's LND node shows it settled (abslctl lnd-invoice-state)",
+        )?;
+        let verified = ctl(
+            &[
+                "lnurl-verify",
+                "--verify",
+                &verify_url,
+                "--payment-hash",
+                &hex(&payment_hash),
+            ],
+            &[],
+        )?;
+        check(
+            verified.trim() == format!("settled {order_sats} sats, preimage {}", hex(&paid)),
+            "anyone can confirm the payment at the LUD-21 verify URL, with no word from the payer: settled, and the preimage it shows matches (abslctl lnurl-verify)",
+        )?;
+        preimage = paid;
+    }
     show(&ctl(
         &[
             "report-paid",

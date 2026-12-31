@@ -86,7 +86,7 @@ In order of what it would cost if it failed.
 - **Whether fiat was delivered.** ABSL cannot see it. Judges decide on the two statements.
 - **Who is one business, and who is a real provider.** The registrar's word, and today the registrar is the sequencer.
 - **That operators are independent.** Two nodes, nine key holders or five judges run by one party give none of the protection their number suggests.
-- **Lightning.** No real Lightning node is connected. The runs play the provider's node; the invoice is read and the preimage checked. LNURL-pay with LUD-21 verify is planned and not built.
+- **Lightning.** Connected through LND's REST interface, pinned to each node's own certificate (`crates/absl-adapters/src/lnd.rs`), and the provider's LNURL-pay link with LUD-21 verify (`apps/absl-providerd/src/lnurl.rs`). Worth checking: a verify URL is the provider's own service, so its word is only as good as the preimage it shows, which `lnurl-verify` checks against the payment hash; and the LUD-06 metadata check is not built yet.
 - **Privacy from the service.** The service sees the relay: the invoice, the Terms and the offer. It cannot read sealed statements.
 - **Availability.** A sequencer, a threshold of key holders or both nodes going down stops new orders. Refunds already signed in advance still need the key holders' threshold.
 - **Backups off the machine.** Backups are by command; nothing schedules them or sends them elsewhere.

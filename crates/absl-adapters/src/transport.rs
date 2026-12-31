@@ -123,3 +123,128 @@ pub fn exchange_trusting(
     }
     Ok(answer)
 }
+
+/// Accepts exactly one certificate: the one in a pinned file, such as an LND
+/// node's `tls.cert`. LND's certificate is its own authority, which ordinary
+/// chain checks refuse as a server certificate; pinning it checks more, not
+/// less: no other certificate, from any authority, is accepted.
+#[derive(Debug)]
+struct PinnedCertificate {
+    certificate: Vec<u8>,
+    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinnedCertificate {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if end_entity.as_ref() == self.certificate.as_slice() {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForName,
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+/// Send `request` over TLS to `service` (`https://host:port`), accepting only
+/// the certificate in `pinned_file`, and return the whole answer.
+///
+/// # Errors
+/// When the file holds no certificate, the service cannot be reached, it
+/// shows any other certificate, or the exchange fails.
+pub fn exchange_pinned(
+    service: &str,
+    request: &[u8],
+    timeout: Duration,
+    pinned_file: &std::path::Path,
+) -> Result<Vec<u8>, String> {
+    let (address, tls) = service_address(service);
+    if !tls {
+        return Err(format!("{service}: a pinned certificate needs https://"));
+    }
+    let pem = std::fs::read(pinned_file)
+        .map_err(|error| format!("cannot read {}: {error}", pinned_file.display()))?;
+    let certificate = rustls_pemfile::certs(&mut pem.as_slice())
+        .next()
+        .ok_or_else(|| format!("{} holds no certificate", pinned_file.display()))?
+        .map_err(|error| {
+            format!(
+                "{} is not a PEM certificate: {error}",
+                pinned_file.display()
+            )
+        })?
+        .as_ref()
+        .to_vec();
+    let socket = address
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut addresses| addresses.next())
+        .ok_or_else(|| format!("`{service}` is not a host:port address"))?;
+    let stream = TcpStream::connect_timeout(&socket, Duration::from_secs(5))
+        .map_err(|error| format!("cannot reach {service}: {error}"))?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|error| error.to_string())?;
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(PinnedCertificate {
+        certificate,
+        algorithms: provider.signature_verification_algorithms,
+    });
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| error.to_string())?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    let host = address
+        .rsplit_once(':')
+        .map_or(address, |(host, _)| host)
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
+    let name = rustls::pki_types::ServerName::try_from(host)
+        .map_err(|_| format!("`{service}` has no usable host name"))?;
+    let connection =
+        rustls::ClientConnection::new(Arc::new(config), name).map_err(|error| error.to_string())?;
+    let mut tls_stream = rustls::StreamOwned::new(connection, stream);
+    tls_stream
+        .write_all(request)
+        .map_err(|error| format!("cannot send to {service} over TLS: {error}"))?;
+    let mut answer = Vec::new();
+    match tls_stream.read_to_end(&mut answer) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof && !answer.is_empty() => {}
+        Err(error) => return Err(format!("no answer from {service} over TLS: {error}")),
+    }
+    Ok(answer)
+}

@@ -209,4 +209,3 @@ The new pool is then registered from the moved notes like any other, with the ne
 
 ## What is still missing
 
-- **Lightning is not connected yet.** The invoice in step 7 comes from your Lightning node; ABSL's link to it (LNURL-pay with LUD-21 verify) is planned.

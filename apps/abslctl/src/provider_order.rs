@@ -1819,3 +1819,179 @@ pub fn move_finish_command(arguments: &[String]) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// `abslctl lnd-invoice`: the provider's LND node makes an invoice for an
+/// order. Prints the invoice and its payment hash; give the invoice to
+/// `send-package --invoice`.
+pub fn lnd_invoice_command(arguments: &[String]) -> Result<(), String> {
+    refuse_unknown(arguments, &["--sats", "--expiry", "--memo"])?;
+    let sats = number(arguments, "--sats", 0)?;
+    if sats == 0 {
+        return Err("--sats is required".to_owned());
+    }
+    let expiry =
+        u32::try_from(number(arguments, "--expiry", 600)?).map_err(|_| "--expiry is too large")?;
+    let memo = flag(arguments, "--memo")?.unwrap_or("ABSL order");
+    let node = absl_adapters::lnd::LndRest::from_env()?;
+    let invoice = node.add_invoice(sats, expiry, memo)?;
+    println!("{}", invoice.bolt11);
+    eprintln!(
+        "Invoice for {sats} sats from node {}, payment hash {}, payable until {}",
+        hex(&invoice.payee_node_id),
+        hex(&invoice.payment_hash),
+        invoice.expires_at
+    );
+    Ok(())
+}
+
+/// `abslctl lnd-pay`: the payer's LND node pays an invoice and prints the
+/// preimage, the payer's proof that it paid.
+pub fn lnd_pay_command(arguments: &[String]) -> Result<(), String> {
+    refuse_unknown(arguments, &["--invoice", "--fee-limit"])?;
+    let invoice = required(arguments, "--invoice")?;
+    let fee_limit = number(arguments, "--fee-limit", 100)?;
+    let node = absl_adapters::lnd::LndRest::from_env()?;
+    let paid = node.pay(invoice, fee_limit)?;
+    println!("{}", hex(&paid.preimage));
+    eprintln!(
+        "Paid: payment hash {}, routing fee {} sats. The preimage above proves it.",
+        hex(&paid.payment_hash),
+        paid.fee_sats
+    );
+    Ok(())
+}
+
+/// `abslctl lnd-invoice-state`: whether an invoice the provider's node made
+/// was paid, read from that node.
+pub fn lnd_invoice_state_command(arguments: &[String]) -> Result<(), String> {
+    refuse_unknown(arguments, &["--payment-hash"])?;
+    let hash = fixed32(required(arguments, "--payment-hash")?, "--payment-hash")?;
+    let node = absl_adapters::lnd::LndRest::from_env()?;
+    match node.invoice_state(hash)? {
+        (
+            absl_adapters::lightning::InvoicePaymentStatus::Settled { amount_sats, .. },
+            Some(preimage),
+        ) => {
+            println!("settled {amount_sats} sats, preimage {}", hex(&preimage));
+        }
+        (absl_adapters::lightning::InvoicePaymentStatus::Pending, _) => {
+            println!("open: not paid yet")
+        }
+        _ => println!("unknown or cancelled"),
+    }
+    Ok(())
+}
+
+/// Split `http://host:port/path` or `https://host:port/path` into the
+/// service and the path the request helper takes.
+fn split_url(url: &str) -> Result<(String, String), String> {
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| format!("{url} is not an http:// or https:// address"))?;
+    let (host, path) = rest
+        .split_once('/')
+        .map_or((rest, String::from("/")), |(host, path)| {
+            (host, format!("/{path}"))
+        });
+    let host = if host.contains(':') {
+        host.to_owned()
+    } else if scheme == "https" {
+        format!("{host}:443")
+    } else {
+        format!("{host}:80")
+    };
+    match scheme {
+        "https" => Ok((format!("https://{host}"), path)),
+        "http" => Ok((host, path)),
+        _ => Err(format!("{url} is not an http:// or https:// address")),
+    }
+}
+
+fn get_url(url: &str) -> Result<Value, String> {
+    let (service, path) = split_url(url)?;
+    let (status, answer) = request("GET", &service, &path, &[], "")?;
+    if status != 200 || answer["status"] == "ERROR" {
+        return Err(format!(
+            "{url} refused: {}",
+            answer["reason"].as_str().unwrap_or("no reason given")
+        ));
+    }
+    Ok(answer)
+}
+
+/// `abslctl lnurl-invoice`: ask a provider's LNURL-pay link for an invoice,
+/// as a wallet does. Prints the invoice, then its LUD-21 verify URL.
+pub fn lnurl_invoice_command(arguments: &[String]) -> Result<(), String> {
+    refuse_unknown(arguments, &["--lnurl", "--sats"])?;
+    let link = required(arguments, "--lnurl")?;
+    let sats = number(arguments, "--sats", 0)?;
+    let pay = get_url(link)?;
+    if pay["tag"] != "payRequest" {
+        return Err(format!("{link} is not an LNURL-pay link"));
+    }
+    let millisats = sats.checked_mul(1000).ok_or("--sats is too large")?;
+    let lowest = pay["minSendable"].as_u64().unwrap_or(0);
+    let highest = pay["maxSendable"].as_u64().unwrap_or(0);
+    if sats == 0 || millisats < lowest || millisats > highest {
+        return Err(format!(
+            "{sats} sats is outside the link's range, {} to {} sats",
+            lowest / 1000,
+            highest / 1000
+        ));
+    }
+    let callback = pay["callback"].as_str().ok_or("the link has no callback")?;
+    let joiner = if callback.contains('?') { '&' } else { '?' };
+    let answer = get_url(&format!("{callback}{joiner}amount={millisats}"))?;
+    let bolt11 = answer["pr"].as_str().ok_or("the link gave no invoice")?;
+    let decoded = absl_adapters::bolt11::decode_bolt11(bolt11)
+        .map_err(|_| "the link's invoice does not decode")?;
+    if decoded.invoice.amount_sats != sats {
+        return Err("the link's invoice is for another amount".to_owned());
+    }
+    let verify = answer["verify"]
+        .as_str()
+        .ok_or("the link gives no LUD-21 verify URL")?;
+    println!("{bolt11}");
+    println!("{verify}");
+    Ok(())
+}
+
+/// `abslctl lnurl-verify`: ask a LUD-21 verify URL whether the invoice was
+/// paid, and check its answer: the invoice it names has this payment hash,
+/// and the preimage it shows hashes to it.
+pub fn lnurl_verify_command(arguments: &[String]) -> Result<(), String> {
+    refuse_unknown(arguments, &["--verify", "--payment-hash"])?;
+    let url = required(arguments, "--verify")?;
+    let hash = fixed32(required(arguments, "--payment-hash")?, "--payment-hash")?;
+    let answer = get_url(url)?;
+    let decoded = answer["pr"]
+        .as_str()
+        .and_then(|bolt11| absl_adapters::bolt11::decode_bolt11(bolt11).ok())
+        .ok_or("the verify answer names no valid invoice")?;
+    if decoded.invoice.payment_hash != hash {
+        return Err("the verify URL answers for another invoice".to_owned());
+    }
+    if answer["settled"] != true {
+        println!("not settled");
+        return Ok(());
+    }
+    let preimage = answer["preimage"]
+        .as_str()
+        .and_then(decode_hex)
+        .ok_or("settled, but no preimage shown")?;
+    let hashed: [u8; 32] = sha2_digest(&preimage);
+    if hashed != hash {
+        return Err("the preimage shown does not match the payment hash: refused".to_owned());
+    }
+    println!(
+        "settled {} sats, preimage {}",
+        decoded.invoice.amount_sats,
+        hex(&preimage)
+    );
+    Ok(())
+}
+
+fn sha2_digest(bytes: &[u8]) -> [u8; 32] {
+    use miniscript::bitcoin::hashes::{Hash, sha256};
+    sha256::Hash::hash(bytes).to_byte_array()
+}

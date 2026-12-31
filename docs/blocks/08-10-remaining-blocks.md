@@ -23,4 +23,4 @@ Left: backups kept off the machine on a schedule; splitting keys into shares (op
 
 Done: the whole lifecycle on a private Signet against two Bitcoin Core nodes, at stages 1, 2 and 3 ([run guide](../ABSL_SIGNET_LIVE_RUN.md)).
 
-Left, in order: connecting Lightning (LNURL-pay with LUD-21 verify), testing with real payers and providers on test networks, the outside audit, then a small pilot with a low cap. No real funds before the audit and the pilot decision.
+Lightning is connected (LND, LNURL-pay with LUD-21 verify). Left, in order: our own audit, testing with real payers and providers on test networks, the outside audit, then a small pilot with a low cap. No real funds before the audit and the pilot decision.

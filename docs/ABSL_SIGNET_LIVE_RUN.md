@@ -19,7 +19,9 @@ In one run, at stage 1 (three key holders) or stage 3 (nine key holders):
 
 Real: every Bitcoin fact. Every collateral output, refund, top-up, renewal, release and move is a real transaction that both nodes check and mine, and both nodes must agree on every reading. The service, its timers, TLS and the key holders' commands are the real programs.
 
-Not real: the people and Lightning. One program holds every key. The run plays the provider's Lightning node: it makes a real BOLT11 invoice and hands the payer the preimage. Both nodes run on one machine, so the run says nothing about independent operators.
+Not real: the people. One program holds every key. Lightning is real with `ABSL_LIVE_LND=1` and two LND nodes (see [Lightning in the run](#lightning-in-the-run)); without it, the run plays the provider's Lightning node: it makes a real BOLT11 invoice and hands the payer the preimage. Both nodes run on one machine, so the run says nothing about independent operators.
+
+If something goes wrong, see [Troubleshooting](troubleshooting.md).
 
 ## Set up two nodes
 
@@ -111,6 +113,38 @@ cargo run -p absl-sequencerd --example signet_daemon_run -- --sandbox
 It needs Bitcoin Core 31.0 or newer at `~/bitcoin/bin` (or set `ABSL_LIVE_BITCOIN_CLI` and `ABSL_LIVE_BITCOIND`). It does not use the two nodes above: it makes a fresh private Signet in `~/absl-sandbox/<time>`, with nodes of its own on ports 39332 and 39342, and mines its first 110 blocks. Then it runs the first seven steps of the run: the sequencer, providers and a payer admitted, a stage-1 pool funded and registered, its key holders signing blocks, and one order accepted, its refund signed in advance and its offer accepted.
 
 It stops there and prints the service's address, the sequencer key, the pool, the pool file, the key files and their passphrase file, and commands to try, such as `abslctl check-pool`, `abslctl notes` and `abslctl report-paid`. The service and the key holders keep running until you press Enter; then the nodes stop. The files stay, and each sandbox starts on a fresh chain, so its blocks are always quick to mine.
+
+## Lightning in the run
+
+With `ABSL_LIVE_LND=1` the run uses two LND nodes on the private Signet, one for the provider and one for the payer, with a channel from the payer to the provider:
+
+1. It starts `absl-providerd`, the provider's LNURL-pay link (LUD-06), from the provider's node.
+2. It asks the link for the order's invoice, as a wallet does (`abslctl lnurl-invoice`), and gets a LUD-21 verify URL with it. The invoice goes into the Terms and the package.
+3. The payer's node pays the invoice over the channel and gets the preimage (`abslctl lnd-pay`). The provider's node shows it settled (`abslctl lnd-invoice-state`).
+4. Anyone can confirm the payment at the verify URL (`abslctl lnurl-verify`), which checks the preimage against the payment hash. That preimage is the payer's proof in the appeal.
+
+LND reaches its node with Neutrino, over Bitcoin's peer-to-peer link: through Bitcoin Core's RPC, LND takes a private Signet for the public one and refuses to start. So node 1 serves block filters (`blockfilterindex=1` and `peerblockfilters=1` in its `bitcoin.conf`). Each LND node's `lnd.conf`:
+
+```
+[Application Options]
+alias=absl-provider            # absl-payer for the payer
+listen=127.0.0.1:9735          # 9736
+rpclisten=127.0.0.1:10009      # 10010
+restlisten=127.0.0.1:8080      # 8081
+noseedbackup=true              # test nodes only
+[Bitcoin]
+bitcoin.signet=true
+bitcoin.signetchallenge=51
+bitcoin.node=neutrino
+[neutrino]
+neutrino.connect=127.0.0.1:38333
+```
+
+The nodes live in `~/absl-signet/lnd-provider` and `~/absl-signet/lnd-payer` (or set `ABSL_LIVE_LND_PROVIDER_DIR`, `ABSL_LIVE_LND_PAYER_DIR` and the `_REST` addresses). LND counts itself synced only when the chain's newest block is recent, so mine one block after a pause. Fund both nodes, open a channel of 1,000,000 sats from the payer to the provider, then:
+
+```
+ABSL_LIVE_LND=1 ABSL_LIVE_STAGE=1 cargo run -p absl-sequencerd --example signet_daemon_run
+```
 
 ## How the run grew
 

@@ -9,6 +9,7 @@ pub mod bitcoin_tx;
 pub mod bolt11;
 pub mod clock;
 pub mod lightning;
+pub mod lnd;
 pub mod note_refund;
 pub mod sequencer;
 pub mod storage;

@@ -33,4 +33,4 @@ ABSL is not a marketplace, a wallet, a bank or the Lightning Network. It cannot 
 
 ## Where it stands
 
-ABSL runs end to end on a private Signet, Bitcoin's test network, against two real Bitcoin Core nodes: funding a pool, orders, appeals, judging, refunds paid on Bitcoin, top-ups, renewals, a provider leaving, a sequencer caught cheating, and a standby taking over. Lightning is not connected yet. ABSL has not been audited and must not hold real funds. [STATUS.md](../STATUS.md) has the details; the [block pages](blocks/README.md) explain each part.
+ABSL runs end to end on a private Signet, Bitcoin's test network, against two real Bitcoin Core nodes: funding a pool, orders, appeals, judging, refunds paid on Bitcoin, top-ups, renewals, a provider leaving, a sequencer caught cheating, and a standby taking over. Lightning runs through two real LND nodes. ABSL has not been audited and must not hold real funds. [STATUS.md](../STATUS.md) has the details; the [block pages](blocks/README.md) explain each part.

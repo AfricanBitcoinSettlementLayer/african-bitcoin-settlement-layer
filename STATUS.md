@@ -71,6 +71,7 @@ Neither means safe for real money.
 | A second checker | `clients/absl-verify-ts`: a TypeScript checker written from the specs, sharing no code with the Rust. It reads every record format, checks every signature and replays a whole pool like `abslctl check-pool`. It agrees with the Rust on every test file and every saved pool. It does not ask Bitcoin; the Rust checker does that. | Tests (27 December 2026) |
 | Saved pool records | `abslctl check-pool --record <new file>` saves every answer a passed check read, so the pool can be checked again with no service, by either checker. Each Signet run saves one; a stage-three record with its full judging log is a test file. | Stand-in nodes, stage 3 (27 December 2026) |
 | Payer SDK | `clients/absl-payer-ts`: everything a payer's wallet signs, checks and seals for an order, from registering to a refund, and voting when drawn as a judge. Before paying it checks the pool, the block, the provider's binding, the invoice and the offer, and signs nothing if one fails. Everything it signs or seals is byte for byte what the Rust makes (`spec/vectors/payer-v1`). | Tests; not yet against a running service (27 December 2026) |
+| Lightning | `abslctl lnd-invoice`, `lnd-pay` and `lnd-invoice-state` talk to LND over REST, pinned to the node's own certificate. `absl-providerd` serves the provider's LNURL-pay link (LUD-06) from its LND node, with a LUD-21 verify URL; `abslctl lnurl-invoice` and `lnurl-verify` use it. With `ABSL_LIVE_LND=1` the Signet run gets the order's invoice from the link, the payer's LND pays it over a channel, and the payment is confirmed at the verify URL. | Stand-in LND nodes (31 December 2026) |
 | Sandbox | `signet_daemon_run -- --sandbox` makes a fresh private Signet with two nodes, a sequencer, a funded pool with its key holders and an open order, and keeps them running to try commands against. See `docs/ABSL_SIGNET_LIVE_RUN.md`. | Stand-in nodes (28 December 2026) |
 | Provider commands | `abslctl provider-admission` and `admit-provider`, `publish-rails`, `seat`, `presign-refund`, `send-package`, `report-paid`, `file-statement`, `leave`, `release`, `move-up` and `move-finish`; for key holders `sign-refund`, `sign-release` and `sign-move`. Each command that signs checks first: a refund must spend only the order's notes and pay the payer's committed script the full amount; a package is checked as the payer's wallet will check it; a release must take every free note to the provider's own script at the stated fee. The Signet run now uses them. | Stand-in nodes, stages 1 and 3 (27 December 2026) |
 | Provider guide | `docs/provider-first-pool.md`: from keys to a running pool, and what a provider does while it runs, with the command for each step. `abslctl pool-entry --pool-sats` now also prints the twenty-note funding transaction for a wallet to fund. | 27 December 2026 |
@@ -90,8 +91,8 @@ Written up in [`docs/ABSL_DESIGN_NOTES_2026-12-16.md`](docs/ABSL_DESIGN_NOTES_20
 
 ### Next
 
-1. **Lightning:** LNURL-pay with LUD-21 verify, and a real Lightning node in the Signet run.
-2. **Open testing:** others run the sandbox and the Signet run and report what breaks; then grants, the outside audit and a capped pilot.
+1. **The Signet run with real LND nodes** (`ABSL_LIVE_LND=1`), stages 1 and 3.
+2. **Our own audit**, then **open testing:** others run the sandbox and the Signet run and report what breaks; then grants, the outside audit and a capped pilot.
 
 ### Known gaps in what is built
 
@@ -105,7 +106,8 @@ Written up in [`docs/ABSL_DESIGN_NOTES_2026-12-16.md`](docs/ABSL_DESIGN_NOTES_20
 
 ### Not started
 
-- **Lightning.** Invoices are read and a payment can be proven by its preimage, but no real Lightning node is connected: in the runs, the run itself plays the provider's node. LNURL-pay with LUD-21 verify is not built.
+- **Lightning without LND.** Without `ABSL_LIVE_LND=1`, the run still plays the provider's Lightning node itself.
+- **The LNURL-pay metadata check.** `abslctl lnurl-invoice` checks the invoice's amount and that it decodes, but not yet that its description hash matches the link's metadata, as LUD-06 asks of wallets.
 - **Security of the service, the rest.** TLS, request limits, backups and a typed passphrase are built. Backups are by command; nothing takes them on a schedule or keeps them elsewhere.
 - **Testing with real payers and providers,** then **an outside audit,** then a capped pilot. No real funds before the audit and the pilot decision.
 

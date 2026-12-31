@@ -242,6 +242,22 @@ For a provider's admission, rails and orders (see docs/provider-first-pool.md):
     with change and fee from the provider's own coins only. Keys come from
     ABSL_PROVIDER_KEY_FILE (the registrar's from ABSL_SEQUENCER_KEY_FILE).
 
+For Lightning, with an LND node named by ABSL_LND_REST (https://host:port),
+ABSL_LND_MACAROON_FILE and ABSL_LND_TLS_CERT (the node's own certificate,
+pinned: no other is accepted):
+
+  abslctl lnd-invoice --sats <n> [--expiry <seconds>] [--memo <text>]
+  abslctl lnd-pay --invoice <bolt11> [--fee-limit <sats>]
+  abslctl lnd-invoice-state --payment-hash <hex>
+  abslctl lnurl-invoice --lnurl <https://.../.well-known/lnurlp/name> --sats <n>
+  abslctl lnurl-verify --verify <LUD-21 verify URL> --payment-hash <hex>
+
+    The provider's node makes invoices; the payer's node pays and prints the
+    preimage. absl-providerd, with ABSL_LNURL_BIND set, serves the provider's
+    LNURL-pay link from its node; lnurl-invoice asks it for an invoice as a
+    wallet does and prints the invoice and its verify URL; lnurl-verify asks
+    that URL whether it was paid and checks the preimage against the hash.
+
 For a pool's key holders, each checking before it signs:
 
   abslctl sign-refund --pool <id> --order <id> --pool-file <entry.json>
@@ -294,6 +310,11 @@ fn main() -> ExitCode {
         Some("move-up") => provider_order::move_up_command(&arguments[1..]),
         Some("sign-move") => provider_order::sign_move_command(&arguments[1..]),
         Some("move-finish") => provider_order::move_finish_command(&arguments[1..]),
+        Some("lnd-invoice") => provider_order::lnd_invoice_command(&arguments[1..]),
+        Some("lnd-pay") => provider_order::lnd_pay_command(&arguments[1..]),
+        Some("lnd-invoice-state") => provider_order::lnd_invoice_state_command(&arguments[1..]),
+        Some("lnurl-invoice") => provider_order::lnurl_invoice_command(&arguments[1..]),
+        Some("lnurl-verify") => provider_order::lnurl_verify_command(&arguments[1..]),
         Some("help" | "--help" | "-h") | None => {
             print!("{USAGE}");
             return ExitCode::SUCCESS;
